@@ -39,6 +39,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
+import vllm_ascend.envs as envs
 from vllm_ascend.utils import vllm_version_is
 
 # Below this many query rows per rank, keep every rank scoring the whole
@@ -336,13 +337,18 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         The exchange adds one collective per layer, so batches below the row
         threshold keep the fully replicated path with zero new communication.
         """
+        min_rows_per_rank = (
+            envs.VLLM_ASCEND_KPOOL_SHARD_MIN_ROWS_PER_RANK
+            if envs.VLLM_ASCEND_KPOOL_DYNAMIC_SHARD
+            else MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK
+        )
         return (
             self.tp_size > 1
             and self.pcp_size == 1
             and self.vllm_config.parallel_config.decode_context_parallel_size == 1
             and not graph_capture
             and self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL
-            and num_rows >= MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK * self.tp_size
+            and num_rows >= min_rows_per_rank * self.tp_size
         )
 
     def _build_indexer_row_shard(
@@ -376,12 +382,22 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         else:
             seq_lens_source = common_attn_metadata.seq_lens.cpu()
         seq_lens_cpu = seq_lens_source[:num_reqs].to(dtype=torch.int64, device="cpu")
+        dynamic_shard = envs.VLLM_ASCEND_KPOOL_DYNAMIC_SHARD
+        min_rows_per_rank = (
+            envs.VLLM_ASCEND_KPOOL_SHARD_MIN_ROWS_PER_RANK
+            if dynamic_shard
+            else MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK
+        )
+        if dynamic_shard and num_rows < MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK * self.tp_size:
+            work_pairs = int((query_lens_cpu * seq_lens_cpu).sum().item())
+            if work_pairs < envs.VLLM_ASCEND_KPOOL_SHARD_MIN_WORK:
+                return None
         sizes = balanced_indexer_row_shard(
             seq_lens_cpu,
             query_lens_cpu,
             self.compress_ratio,
             self.tp_size,
-            MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK,
+            min_rows_per_rank,
         )
         if sizes is None:
             return None

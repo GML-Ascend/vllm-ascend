@@ -15,6 +15,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
+import vllm_ascend.envs as envs
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
 from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
@@ -1123,7 +1124,15 @@ class KDARecoverSSMCommitContext:
         # Most aligned decode steps do not cross a cache-block boundary. Recover
         # them without boundary matrices; only crossing requests use the full path.
         # Both kernels select requests on-device, without synchronizing graph replay.
-        value_tile = RECOVERSSM_VALUE_TILE * 2 if is_a5 else RECOVERSSM_VALUE_TILE
+        if (
+            envs.VLLM_ASCEND_RECOVERSSM_A3_OPT
+            and not is_a5
+            and state_ref.dtype == torch.float32
+            and key_dim == value_dim == 128
+        ):
+            value_tile = RECOVERSSM_VALUE_TILE_LARGE
+        else:
+            value_tile = RECOVERSSM_VALUE_TILE * 2 if is_a5 else RECOVERSSM_VALUE_TILE
         bytes_per_row = RECOVERSSM_COMMIT_UB_MATRICES * block_k * matrix_element_size
         max_rows = max(1, get_ub_size_bytes() // bytes_per_row - RECOVERSSM_COMMIT_UB_HEADROOM_ROWS)
         value_tile = min(value_tile, 1 << (max_rows.bit_length() - 1))

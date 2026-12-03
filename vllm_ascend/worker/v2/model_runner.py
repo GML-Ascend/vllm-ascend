@@ -403,6 +403,16 @@ class NPUModelRunner(GPUModelRunner):
             # memory profiling.
             join_nz_warm_thread()
 
+        import vllm_ascend.envs as envs
+
+        if (
+            envs.VLLM_ASCEND_KDA_LINEAR_W8A8_MODE not in ("", "0", "false", "False")
+            or envs.VLLM_ASCEND_FORCE_BF16_NZ
+        ):
+            from vllm_ascend.models.glm5next.kda_w8a8 import apply_kda_post_load_optimizations
+
+            apply_kda_post_load_optimizations(self)
+
         if self.is_pooling_model and not vllm_version_is("0.34.0"):
             from vllm.model_executor.models.transformers.pooling import (
                 ClassifierWithReshape,

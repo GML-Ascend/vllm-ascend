@@ -90,6 +90,27 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # KDA linear in-place W8A8 FRACTAL_NZ dynamic quantization mode
+    # ("", "0", "w8a8_nz", "w8a8_nz_inproj", "w8a8_nz_qkv").
+    "VLLM_ASCEND_KDA_LINEAR_W8A8_MODE": lambda: os.getenv("VLLM_ASCEND_KDA_LINEAR_W8A8_MODE", "").strip(),
+    # Convert remaining BF16 KDA/MTP projection weights to FRACTAL_NZ after load.
+    "VLLM_ASCEND_FORCE_BF16_NZ": lambda: _bool_env("VLLM_ASCEND_FORCE_BF16_NZ", False),
+    # Enable larger main commit tile size (BV=128) for KDA RecoverSSM on A3.
+    "VLLM_ASCEND_RECOVERSSM_A3_OPT": lambda: _bool_env("VLLM_ASCEND_RECOVERSSM_A3_OPT", False),
+    # Enable workload-aware dynamic TP row sharding for KPool indexer prefills.
+    "VLLM_ASCEND_KPOOL_DYNAMIC_SHARD": lambda: _bool_env("VLLM_ASCEND_KPOOL_DYNAMIC_SHARD", False),
+    # Minimum rows per TP rank when VLLM_ASCEND_KPOOL_DYNAMIC_SHARD is enabled.
+    "VLLM_ASCEND_KPOOL_SHARD_MIN_ROWS_PER_RANK": lambda: int(
+        os.getenv("VLLM_ASCEND_KPOOL_SHARD_MIN_ROWS_PER_RANK", "16")
+    ),
+    # Minimum work-pair threshold (sum of query_len * seq_len) for dynamic KPool sharding.
+    "VLLM_ASCEND_KPOOL_SHARD_MIN_WORK": lambda: int(
+        os.getenv("VLLM_ASCEND_KPOOL_SHARD_MIN_WORK", str(64 * 1024 * 1024))
+    ),
+    # Skip redundant output copy on pure speculative-verify KDA decode steps.
+    "VLLM_ASCEND_KDA_ZERO_COPY_OUT": lambda: _bool_env("VLLM_ASCEND_KDA_ZERO_COPY_OUT", False),
+    # Use per-channel INT8 FRACTAL_NZ quantization for MTP draft LM head greedy argmax.
+    "VLLM_ASCEND_DRAFT_LMHEAD_INT8": lambda: _bool_env("VLLM_ASCEND_DRAFT_LMHEAD_INT8", False),
 }
 
 # end-env-vars-definition

@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -26,8 +27,35 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import direct_register_custom_op
 
+import vllm_ascend.envs as envs
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.utils import is_rot_weight_used
+
+_ACL_FORMAT_FRACTAL_ND = 2
+_ACL_FORMAT_FRACTAL_NZ = 29
+
+
+def _ensure_draft_lmhead_int8_cache(head: nn.Module) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    try:
+        import torch_npu
+    except ImportError:
+        return None, None
+    weight = head.weight
+    ptr = weight.data_ptr()
+    cache = getattr(head, "_draft_int8_cache", None)
+    if cache is not None and cache[0] == ptr:
+        return cache[1], cache[2]
+    if torch.npu.is_current_stream_capturing():
+        return None, None
+    with torch.no_grad():
+        w_nd = torch_npu.npu_format_cast(weight.detach(), _ACL_FORMAT_FRACTAL_ND)
+        w_f32 = w_nd.float()
+        scale = w_f32.abs().amax(dim=-1).clamp(min=1e-6) / 127.0
+        w_int8 = (w_f32 / scale[:, None]).round().clamp(-127, 127).to(torch.int8)
+        w_t_nz = torch_npu.npu_format_cast(w_int8.t().contiguous(), _ACL_FORMAT_FRACTAL_NZ)
+        scale_f32 = scale.to(torch.float32).contiguous()
+    head._draft_int8_cache = (ptr, w_t_nz, scale_f32)
+    return w_t_nz, scale_f32
 
 from .model import (
     Glm5NextDecoderLayer,
@@ -211,6 +239,8 @@ class Glm5NextMultiTokenPredictor(nn.Module):
     ) -> torch.Tensor:
         current_step_idx = spec_step_idx % self.num_mtp_layers
         mtp_layer = self._mtp_layers[current_step_idx]
+        if envs.VLLM_ASCEND_DRAFT_LMHEAD_INT8:
+            _ensure_draft_lmhead_int8_cache(mtp_layer.shared_head.head)
         # hidden_states is already post-final-norm (produced in the layer
         # forward and recycled as-is); apply the LM head only, without a
         # second RMSNorm.
@@ -223,13 +253,50 @@ class Glm5NextMultiTokenPredictor(nn.Module):
     ) -> torch.Tensor:
         current_step_idx = spec_step_idx % self.num_mtp_layers
         mtp_layer = self._mtp_layers[current_step_idx]
+        head = mtp_layer.shared_head.head
+        if envs.VLLM_ASCEND_DRAFT_LMHEAD_INT8:
+            w_nz, w_scale = _ensure_draft_lmhead_int8_cache(head)
+            logits_processor = self.logits_processor
+            if w_nz is not None and not (logits_processor.scale <= 0.0 and logits_processor.scale != 1.0):
+                import torch_npu
+
+                orig_shape = hidden_states.shape
+                x = hidden_states.reshape(-1, orig_shape[-1])
+                xq, xs = torch_npu.npu_dynamic_quant(x)
+                logits = torch_npu.npu_quant_matmul(
+                    xq,
+                    w_nz,
+                    w_scale,
+                    pertoken_scale=xs,
+                    output_dtype=torch.bfloat16,
+                )
+                if getattr(head, "bias", None) is not None:
+                    logits = logits + head.bias
+                if logits_processor.soft_cap is not None:
+                    logits = torch.tanh(logits / logits_processor.soft_cap) * logits_processor.soft_cap
+                if logits_processor.scale != 1.0:
+                    logits = logits * logits_processor.scale
+                logits_processor._mask_outside_vocab(logits, head)
+
+                local_max_vals, local_max_indices = logits.max(dim=-1)
+                global_indices = local_max_indices + head.shard_indices.org_vocab_start_index
+                tp_size = head.tp_size
+                if tp_size == 1:
+                    return global_indices.view(orig_shape[:-1])
+
+                local_pair = torch.stack([local_max_vals.float(), global_indices.float()], dim=-1)
+                gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
+                gathered = gathered.view(x.shape[0], tp_size, 2)
+                max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
+                top_tokens = gathered[:, :, 1].gather(dim=-1, index=max_rank_idx)
+                return top_tokens.squeeze(-1).to(torch.int64).view(orig_shape[:-1])
         # Vocab-parallel argmax for the greedy draft: per-rank head projection
         # + local argmax + a [batch, 2*tp] (value, index) reduce, instead of
         # materializing and all-gathering full [N, vocab] logits per draft
         # step. Tie-breaking matches the full argmax (shards are contiguous
         # and rank-ordered, so the lowest-rank winner is the lowest global
         # index), so greedy draft tokens are unchanged.
-        return self.logits_processor.get_top_tokens(mtp_layer.shared_head.head, hidden_states)
+        return self.logits_processor.get_top_tokens(head, hidden_states)
 
 
 @support_torch_compile

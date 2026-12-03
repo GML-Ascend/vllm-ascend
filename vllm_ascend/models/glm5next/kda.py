@@ -29,6 +29,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
+import vllm_ascend.envs as envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBackend, AscendGDNHostMetadataBuilder
 from vllm_ascend.attention.utils import (
@@ -648,12 +649,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 device=hidden_states.device,
             )
         # Keep the layer's dispatch outside piecewise graph compilation.
-        self._forward_core(
+        zc_core_out = self._forward_core(
             qkv_proj_states=qkv,
             g1=g1,
             beta=beta,
             core_attn_out=core_attn_out,
         )
+        if zc_core_out is not None:
+            core_attn_out = zc_core_out
         core_attn_out = self.o_norm(core_attn_out, g2)
         core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
         use_pcp_reduce_scatter = False
@@ -694,7 +697,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         g1: torch.Tensor,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
-    ) -> None:
+    ) -> torch.Tensor | None:
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
 
@@ -866,14 +869,24 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     lower_bound,
                     num_accepted_tokens,
                 )
-            if spec_token_indx is None:
+            zero_copy_spec_out: torch.Tensor | None = None
+            if (
+                envs.VLLM_ASCEND_KDA_ZERO_COPY_OUT
+                and q_ns is None
+                and (non_spec_token_indx is None or non_spec_token_indx.numel() == 0)
+                and spec_output.shape == core_attn_out.shape
+            ):
+                zero_copy_spec_out = spec_output
+            elif spec_token_indx is None:
                 core_attn_out[:, : spec_output.shape[1]].copy_(spec_output)
             else:
                 core_attn_out[0].index_copy_(0, spec_token_indx, spec_output[0])
+        else:
+            zero_copy_spec_out = None
 
         if q_ns is None:
             maybe_save_kv_layer_to_connector(self.prefix, [])
-            return
+            return zero_copy_spec_out
         q_ns, k_ns, v_ns = rearrange(q_ns), rearrange(k_ns), rearrange(v_ns)
         metadata = attn_metadata_narrowed
         decode_tokens = metadata.num_decode_tokens if metadata.num_prefills > 0 else q_ns.shape[1]
