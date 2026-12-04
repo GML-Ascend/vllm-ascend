@@ -1,0 +1,558 @@
+diff --git a/attention/recurrent_kda/op_host/op_api/aclnn_recurrent_kda.cpp b/attention/recurrent_kda/op_host/op_api/aclnn_recurrent_kda.cpp
+index 0cc8ff962..d4e7a9a23 100644
+--- a/attention/recurrent_kda/op_host/op_api/aclnn_recurrent_kda.cpp
++++ b/attention/recurrent_kda/op_host/op_api/aclnn_recurrent_kda.cpp
+@@ -374,12 +374,77 @@ static void SetInputOriginalShape(RecurrentKdaParams& params)
+     SetTensorOriginalShape(params.numAcceptedTokensOptional);
+ }
+ 
+-static aclnnStatus PreProcess(RecurrentKdaParams& params, aclOpExecutor* executor)
++static bool CanPassQkvViewDirectly(const aclTensor* tensor, RecurrentKdaLayout layout)
++{
++    if (tensor == nullptr) {
++        return false;
++    }
++    const auto& shape = tensor->GetViewShape();
++    const auto& strides = tensor->GetViewStrides();
++    if (layout == RecurrentKdaLayout::TND) {
++        if (shape.GetDimNum() != 3 || strides.size() != 3) {
++            return false;
++        }
++        int64_t t = shape.GetDim(0);
++        int64_t h = shape.GetDim(1);
++        int64_t d = shape.GetDim(2);
++        if (d > 1 && strides[2] != 1) {
++            return false;
++        }
++        if (h > 1 && strides[1] < d) {
++            return false;
++        }
++        if (t > 1 && strides[0] < d) {
++            return false;
++        }
++        return true;
++    }
++    if (shape.GetDimNum() != 4 || strides.size() != 4) {
++        return false;
++    }
++    int64_t b = shape.GetDim(0);
++    int64_t s = shape.GetDim(1);
++    int64_t h = shape.GetDim(2);
++    int64_t d = shape.GetDim(3);
++    if (d > 1 && strides[3] != 1) {
++        return false;
++    }
++    if (h > 1 && strides[2] < d) {
++        return false;
++    }
++    if (s > 1) {
++        if (strides[1] < d) {
++            return false;
++        }
++        if (b > 1 && strides[0] != s * strides[1]) {
++            return false;
++        }
++    } else if (b > 1 && strides[0] < d) {
++        return false;
++    }
++    return true;
++}
++
++static aclnnStatus PrepareQkvForKernel(const aclTensor*& tensor, RecurrentKdaLayout layout, aclOpExecutor* executor)
++{
++    if (tensor == nullptr || IsContiguous(tensor)) {
++        return ACLNN_SUCCESS;
++    }
++    if (CanPassQkvViewDirectly(tensor, layout)) {
++        tensor = executor->CreateView(tensor, tensor->GetViewShape(), tensor->GetStorageShape(),
++                                      tensor->GetViewStrides(), tensor->GetViewOffset());
++        CHECK_RET(tensor != nullptr, ACLNN_ERR_INNER_NULLPTR);
++        return ACLNN_SUCCESS;
++    }
++    return DataContiguous(tensor, executor);
++}
++
++static aclnnStatus PreProcess(RecurrentKdaParams& params, RecurrentKdaLayout layout, aclOpExecutor* executor)
+ {
+     SetInputOriginalShape(params);
+-    CHECK_RET(DataContiguous(params.query, executor) == ACLNN_SUCCESS, ACLNN_ERR_INNER_NULLPTR);
+-    CHECK_RET(DataContiguous(params.key, executor) == ACLNN_SUCCESS, ACLNN_ERR_INNER_NULLPTR);
+-    CHECK_RET(DataContiguous(params.value, executor) == ACLNN_SUCCESS, ACLNN_ERR_INNER_NULLPTR);
++    CHECK_RET(PrepareQkvForKernel(params.query, layout, executor) == ACLNN_SUCCESS, ACLNN_ERR_INNER_NULLPTR);
++    CHECK_RET(PrepareQkvForKernel(params.key, layout, executor) == ACLNN_SUCCESS, ACLNN_ERR_INNER_NULLPTR);
++    CHECK_RET(PrepareQkvForKernel(params.value, layout, executor) == ACLNN_SUCCESS, ACLNN_ERR_INNER_NULLPTR);
+     CHECK_RET(DataContiguous(params.gate, executor) == ACLNN_SUCCESS, ACLNN_ERR_INNER_NULLPTR);
+     CHECK_RET(DataContiguous(params.beta, executor) == ACLNN_SUCCESS, ACLNN_ERR_INNER_NULLPTR);
+     CHECK_RET(DataContiguous(params.cuSeqlensOptional, executor) == ACLNN_SUCCESS, ACLNN_ERR_INNER_NULLPTR);
+@@ -445,7 +510,7 @@ aclnnStatus aclnnRecurrentKdaGetWorkspaceSize(
+     RecurrentKdaLayout parsedLayout = RecurrentKdaLayout::BSND;
+     CHECK_RET(ParseLayout(params.layout, parsedLayout), ACLNN_ERR_PARAM_INVALID);
+     CHECK_RET(CheckShape(params, parsedLayout), ACLNN_ERR_PARAM_INVALID);
+-    CHECK_RET(PreProcess(params, executorPtr) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
++    CHECK_RET(PreProcess(params, parsedLayout, executorPtr) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
+ 
+     aclTensor* initialStateForKernel = params.initialStateRef;
+     if (!IsContiguous(initialStateForKernel)) {
+diff --git a/attention/recurrent_kda/op_host/recurrent_kda_def.cpp b/attention/recurrent_kda/op_host/recurrent_kda_def.cpp
+index 66b98ca5f..834b426cf 100644
+--- a/attention/recurrent_kda/op_host/recurrent_kda_def.cpp
++++ b/attention/recurrent_kda/op_host/recurrent_kda_def.cpp
+@@ -25,9 +25,9 @@ public:
+         const std::initializer_list<ge::DataType> stateTypes = {ge::DT_BF16, ge::DT_FLOAT};
+         const std::initializer_list<ge::Format> formats = {ge::FORMAT_ND};
+ 
+-        this->Input("query").ParamType(REQUIRED).DataTypeList(qkvTypes).FormatList(formats);
+-        this->Input("key").ParamType(REQUIRED).DataTypeList(qkvTypes).FormatList(formats);
+-        this->Input("value").ParamType(REQUIRED).DataTypeList(qkvTypes).FormatList(formats);
++        this->Input("query").ParamType(REQUIRED).DataTypeList(qkvTypes).FormatList(formats).IgnoreContiguous();
++        this->Input("key").ParamType(REQUIRED).DataTypeList(qkvTypes).FormatList(formats).IgnoreContiguous();
++        this->Input("value").ParamType(REQUIRED).DataTypeList(qkvTypes).FormatList(formats).IgnoreContiguous();
+         this->Input("gate")
+             .ParamType(REQUIRED)
+             .DataTypeList({ge::DT_FLOAT, ge::DT_BF16, ge::DT_FLOAT16})
+diff --git a/attention/recurrent_kda/op_host/recurrent_kda_tiling.cpp b/attention/recurrent_kda/op_host/recurrent_kda_tiling.cpp
+index dd8c8cc40..9af769f0a 100644
+--- a/attention/recurrent_kda/op_host/recurrent_kda_tiling.cpp
++++ b/attention/recurrent_kda/op_host/recurrent_kda_tiling.cpp
+@@ -82,6 +82,22 @@ void CopyOptionalOriginShape(gert::TilingContext* context, size_t index, gert::S
+     }
+ }
+ 
++template <typename StrideType>
++void CopyInputStrides(const StrideType* src, std::array<int64_t, RKDA_STATE_DIM_NUM>& dst, size_t& rank)
++{
++    if (src == nullptr) {
++        return;
++    }
++    size_t dimNum = src->GetDimNum();
++    if (dimNum == 0 || dimNum > RKDA_STATE_DIM_NUM) {
++        return;
++    }
++    for (size_t i = 0; i < dimNum; ++i) {
++        dst[i] = src->GetStride(i);
++    }
++    rank = dimNum;
++}
++
+ template <typename StrideType>
+ void CopyStateStrides(const StrideType* src, std::array<int64_t, RKDA_STATE_DIM_NUM>& dst, bool& hasStrides)
+ {
+@@ -105,6 +121,9 @@ RecurrentKdaTilingContext RecurrentKdaTiling::BuildProcessorContext() const
+     ctx.gateShape = context_->GetInputShape(GATE_INDEX)->GetOriginShape();
+     ctx.betaShape = context_->GetInputShape(BETA_INDEX)->GetOriginShape();
+     ctx.stateShape = context_->GetInputShape(STATE_INDEX)->GetOriginShape();
++    CopyInputStrides(context_->GetInputStride(QUERY_INDEX), ctx.queryStrides, ctx.queryStrideRank);
++    CopyInputStrides(context_->GetInputStride(KEY_INDEX), ctx.keyStrides, ctx.keyStrideRank);
++    CopyInputStrides(context_->GetInputStride(VALUE_INDEX), ctx.valueStrides, ctx.valueStrideRank);
+     CopyStateStrides(context_->GetInputStride(STATE_INDEX), ctx.stateInStrides, ctx.hasStateInStrides);
+     const size_t stateOutputIndex =
+         tilingData_.inplaceFinalState == 1 ? INITIAL_STATE_OUTPUT_INDEX : FINAL_STATE_OUTPUT_INDEX;
+diff --git a/attention/recurrent_kda/op_host/recurrent_kda_tiling_processor.h b/attention/recurrent_kda/op_host/recurrent_kda_tiling_processor.h
+index 225a223d2..08248f6fb 100644
+--- a/attention/recurrent_kda/op_host/recurrent_kda_tiling_processor.h
++++ b/attention/recurrent_kda/op_host/recurrent_kda_tiling_processor.h
+@@ -47,7 +47,7 @@ static constexpr size_t RKDA_DIM_3 = 3;
+ static constexpr uint32_t RKDA_LAYOUT_BSND = 0;
+ static constexpr uint32_t RKDA_LAYOUT_TND = 1;
+ static constexpr size_t RKDA_MAX_MTP = 8;
+-static constexpr int64_t RKDA_INPUT_BUFFER_NUM = 2;
++static constexpr int64_t RKDA_INPUT_BUFFER_NUM = 1;
+ static constexpr int64_t RKDA_UB_GUARD_BYTES = 2048;
+ static constexpr size_t RKDA_SYS_WORKSPACE_SIZE = 16U * 1024U * 1024U;
+ // On A5, broadTmp aliases state in UB when K hits this fused-reduce size.
+@@ -88,6 +88,12 @@ struct RecurrentKdaTilingContext {
+     ge::DataType cuSeqlensDtype = ge::DT_INT64;
+     ge::DataType ssmStateIndicesDtype = ge::DT_INT64;
+     ge::DataType acceptedTokensDtype = ge::DT_INT64;
++    std::array<int64_t, RKDA_STATE_DIM_NUM> queryStrides = {};
++    std::array<int64_t, RKDA_STATE_DIM_NUM> keyStrides = {};
++    std::array<int64_t, RKDA_STATE_DIM_NUM> valueStrides = {};
++    size_t queryStrideRank = 0;
++    size_t keyStrideRank = 0;
++    size_t valueStrideRank = 0;
+     std::array<int64_t, RKDA_STATE_DIM_NUM> stateInStrides = {};
+     std::array<int64_t, RKDA_STATE_DIM_NUM> stateOutStrides = {};
+     bool hasStateInStrides = false;
+@@ -214,6 +220,94 @@ private:
+         return ge::GRAPH_SUCCESS;
+     }
+ 
++    ge::graphStatus ResolveAndValidateQkvStrides(const gert::Shape& shape,
++                                                 const std::array<int64_t, RKDA_STATE_DIM_NUM>& rawStrides,
++                                                 size_t strideRank, const char* name, uint64_t& tokenStride,
++                                                 uint64_t& headStride) const
++    {
++        if (ctx_.layout == RKDA_LAYOUT_TND) {
++            int64_t t = shape.GetDim(RKDA_DIM_0);
++            int64_t h = shape.GetDim(RKDA_DIM_1);
++            int64_t d = shape.GetDim(RKDA_DIM_2);
++            tokenStride = static_cast<uint64_t>(h * d);
++            headStride = static_cast<uint64_t>(d);
++            if (strideRank == 3) {
++                OP_CHECK_IF(d > 1 && rawStrides[2] != 1,
++                            OP_LOGE_FOR_INVALID_STRIDE(ctx_.nodeName, name, std::to_string(rawStrides[2]),
++                                                       "last dim stride must be 1"),
++                            return ge::GRAPH_FAILED);
++                if (h > 1) {
++                    OP_CHECK_IF(rawStrides[1] < d,
++                                OP_LOGE_FOR_INVALID_STRIDE(ctx_.nodeName, name, std::to_string(rawStrides[1]),
++                                                           "head stride must >= D"),
++                                return ge::GRAPH_FAILED);
++                    headStride = static_cast<uint64_t>(rawStrides[1]);
++                }
++                if (t > 1) {
++                    OP_CHECK_IF(rawStrides[0] < d,
++                                OP_LOGE_FOR_INVALID_STRIDE(ctx_.nodeName, name, std::to_string(rawStrides[0]),
++                                                           "token stride must >= D"),
++                                return ge::GRAPH_FAILED);
++                    tokenStride = static_cast<uint64_t>(rawStrides[0]);
++                }
++            }
++            return ge::GRAPH_SUCCESS;
++        }
++        int64_t b = shape.GetDim(RKDA_DIM_0);
++        int64_t s = shape.GetDim(RKDA_DIM_1);
++        int64_t h = shape.GetDim(RKDA_DIM_2);
++        int64_t d = shape.GetDim(RKDA_DIM_3);
++        tokenStride = static_cast<uint64_t>(h * d);
++        headStride = static_cast<uint64_t>(d);
++        if (strideRank == 4) {
++            OP_CHECK_IF(d > 1 && rawStrides[3] != 1,
++                        OP_LOGE_FOR_INVALID_STRIDE(ctx_.nodeName, name, std::to_string(rawStrides[3]),
++                                                   "last dim stride must be 1"),
++                        return ge::GRAPH_FAILED);
++            if (h > 1) {
++                OP_CHECK_IF(rawStrides[2] < d,
++                            OP_LOGE_FOR_INVALID_STRIDE(ctx_.nodeName, name, std::to_string(rawStrides[2]),
++                                                       "head stride must >= D"),
++                            return ge::GRAPH_FAILED);
++                headStride = static_cast<uint64_t>(rawStrides[2]);
++            }
++            if (s > 1) {
++                OP_CHECK_IF(rawStrides[1] < d,
++                            OP_LOGE_FOR_INVALID_STRIDE(ctx_.nodeName, name, std::to_string(rawStrides[1]),
++                                                       "token stride must >= D"),
++                            return ge::GRAPH_FAILED);
++                OP_CHECK_IF(b > 1 && rawStrides[0] != s * rawStrides[1],
++                            OP_LOGE_FOR_INVALID_STRIDE(ctx_.nodeName, name, std::to_string(rawStrides[0]),
++                                                       "batch stride must equal S * tokenStride"),
++                            return ge::GRAPH_FAILED);
++                tokenStride = static_cast<uint64_t>(rawStrides[1]);
++            } else if (b > 1) {
++                OP_CHECK_IF(rawStrides[0] < d,
++                            OP_LOGE_FOR_INVALID_STRIDE(ctx_.nodeName, name, std::to_string(rawStrides[0]),
++                                                       "batch stride must >= D when S==1"),
++                            return ge::GRAPH_FAILED);
++                tokenStride = static_cast<uint64_t>(rawStrides[0]);
++            }
++        }
++        return ge::GRAPH_SUCCESS;
++    }
++
++    ge::graphStatus CheckQkvStrides(const gert::Shape& queryShape, const gert::Shape& keyShape,
++                                    const gert::Shape& valueShape) const
++    {
++        uint64_t ts = 0;
++        uint64_t hs = 0;
++        if (ResolveAndValidateQkvStrides(queryShape, ctx_.queryStrides, ctx_.queryStrideRank, "query", ts, hs) !=
++                ge::GRAPH_SUCCESS ||
++            ResolveAndValidateQkvStrides(keyShape, ctx_.keyStrides, ctx_.keyStrideRank, "key", ts, hs) !=
++                ge::GRAPH_SUCCESS ||
++            ResolveAndValidateQkvStrides(valueShape, ctx_.valueStrides, ctx_.valueStrideRank, "value", ts, hs) !=
++                ge::GRAPH_SUCCESS) {
++            return ge::GRAPH_FAILED;
++        }
++        return ge::GRAPH_SUCCESS;
++    }
++
+     ge::graphStatus CheckStateStrides() const
+     {
+         if (ValidateStateStrides(ResolveStateStrides(false), "initial_state") != ge::GRAPH_SUCCESS) {
+@@ -428,7 +522,8 @@ private:
+                         "V] otherwise; without ssm_state_indices, state_capacity must equal seq_num"),
+                     return ge::GRAPH_FAILED);
+ 
+-        if (CheckStateStrides() != ge::GRAPH_SUCCESS) {
++        if (CheckQkvStrides(queryShape, keyShape, valueShape) != ge::GRAPH_SUCCESS ||
++            CheckStateStrides() != ge::GRAPH_SUCCESS) {
+             return ge::GRAPH_FAILED;
+         }
+ 
+@@ -474,6 +569,16 @@ private:
+         tiling.stateOutStride1 = static_cast<uint64_t>(stateOutStrides[RKDA_DIM_1]);
+         tiling.stateOutStride2 = static_cast<uint64_t>(stateOutStrides[RKDA_DIM_2]);
+         tiling.stateOutStride3 = static_cast<uint64_t>(stateOutStrides[RKDA_DIM_3]);
++        uint64_t qTs = 0, qHs = 0, kTs = 0, kHs = 0, vTs = 0, vHs = 0;
++        (void)ResolveAndValidateQkvStrides(queryShape, ctx_.queryStrides, ctx_.queryStrideRank, "query", qTs, qHs);
++        (void)ResolveAndValidateQkvStrides(ctx_.keyShape, ctx_.keyStrides, ctx_.keyStrideRank, "key", kTs, kHs);
++        (void)ResolveAndValidateQkvStrides(valueShape, ctx_.valueStrides, ctx_.valueStrideRank, "value", vTs, vHs);
++        tiling.queryTokenStride = qTs;
++        tiling.queryHeadStride = qHs;
++        tiling.keyTokenStride = kTs;
++        tiling.keyHeadStride = kHs;
++        tiling.valueTokenStride = vTs;
++        tiling.valueHeadStride = vHs;
+         tiling.scale = ctx_.scale;
+         tiling.lowerBound = ctx_.lowerBound;
+         tiling.layout = ctx_.layout;
+diff --git a/attention/recurrent_kda/op_kernel/arch22/recurrent_kda_arch22.h b/attention/recurrent_kda/op_kernel/arch22/recurrent_kda_arch22.h
+index f830fc359..3c589377c 100644
+--- a/attention/recurrent_kda/op_kernel/arch22/recurrent_kda_arch22.h
++++ b/attention/recurrent_kda/op_kernel/arch22/recurrent_kda_arch22.h
+@@ -25,7 +25,7 @@ namespace RecurrentKda {
+ using namespace matmul;
+ using namespace AscendC;
+ constexpr uint64_t BUFFER_NUM = 1;
+-constexpr uint64_t INPUT_BUFFER_NUM = 2;
++constexpr uint64_t INPUT_BUFFER_NUM = 1;
+ constexpr uint32_t MAX_OUT_BUFFER_NUM = 2;
+ constexpr uint64_t MAX_MTP = 8;
+ constexpr uint64_t BF16_NUM_PER_BLOCK = 16;
+@@ -70,6 +70,12 @@ public:
+         NV_ = tilingData->nv;
+         realV_ = tilingData->dv;
+         stateCapacity_ = tilingData->sBlockNum;
++        queryTokenStride_ = tilingData->queryTokenStride;
++        queryHeadStride_ = tilingData->queryHeadStride;
++        keyTokenStride_ = tilingData->keyTokenStride;
++        keyHeadStride_ = tilingData->keyHeadStride;
++        valueTokenStride_ = tilingData->valueTokenStride;
++        valueHeadStride_ = tilingData->valueHeadStride;
+         ssmStateStride_ = tilingData->ssmStateStride;
+         stateInStride0_ = tilingData->stateInStride0;
+         stateInStride1_ = tilingData->stateInStride1;
+@@ -110,6 +116,7 @@ public:
+         eventVToSInitialized_ = false;
+         eventVToMte3Initialized_ = false;
+         eventMte3ToVInitialized_ = false;
++        betaPrecomputed_ = false;
+     }
+ 
+     __aicore__ inline void Init(const RKDAInitParams& initParams, TPipe* pipe)
+@@ -449,21 +456,24 @@ private:
+ 
+     __aicore__ inline void NormalizeRows(LocalTensor<float>& tensor, int32_t seqLen)
+     {
+-        for (int32_t row = 0; row < seqLen; ++row) {
+-            uint32_t rowOffset = static_cast<uint32_t>(row) * alignK_;
+-            Mul(broadTmpInUb, tensor[rowOffset], tensor[rowOffset], alignK_);
+-            PipeBarrier<PIPE_V>();
+-            ReduceSumDispatch(deltaInUb, broadTmpInUb, 1);
+-            PipeBarrier<PIPE_V>();
+-            Sqrt(deltaInUb, deltaInUb, 1);
+-            PipeBarrier<PIPE_V>();
+-            SyncVToS();
+-            float norm = deltaInUb.GetValue(0);
++        if (seqLen <= 0) {
++            return;
++        }
++        uint32_t rows = static_cast<uint32_t>(seqLen);
++        Mul(broadTmpInUb, tensor, tensor, rows * alignK_);
++        PipeBarrier<PIPE_V>();
++        ReduceSumDispatch(deltaInUb, broadTmpInUb, rows);
++        PipeBarrier<PIPE_V>();
++        Sqrt(deltaInUb, deltaInUb, rows);
++        PipeBarrier<PIPE_V>();
++        SyncVToS();
++        for (uint32_t row = 0; row < rows; ++row) {
++            float norm = deltaInUb.GetValue(row);
+             if (norm > 0.0f) {
+-                Muls(tensor[rowOffset], tensor[rowOffset], 1.0f / norm, alignK_);
+-                PipeBarrier<PIPE_V>();
++                Muls(tensor[row * alignK_], tensor[row * alignK_], 1.0f / norm, alignK_);
+             }
+         }
++        PipeBarrier<PIPE_V>();
+     }
+ 
+     __aicore__ inline void ApplyGateInKernel(uint64_t head, int32_t seqLen)
+@@ -481,9 +491,7 @@ private:
+         }
+ 
+         if (safeGate_) {
+-            Muls(gateInUb, gateInUb, expA, total);
+-            PipeBarrier<PIPE_V>();
+-            Muls(broadTmpInUb, gateInUb, -1.0f, total);
++            Muls(broadTmpInUb, gateInUb, -expA, total);
+             PipeBarrier<PIPE_V>();
+             Exp(broadTmpInUb, broadTmpInUb, total);
+             PipeBarrier<PIPE_V>();
+@@ -511,8 +519,10 @@ private:
+     __aicore__ inline void CopyInGate(uint64_t gateOffset, int32_t seqLen)
+     {
+         LocalTensor<gateType> gateLocal = gateInQueue_.AllocTensor<gateType>();
+-        Duplicate<gateType>(gateLocal, static_cast<gateType>(0), alignK_ * static_cast<uint32_t>(seqLen));
+-        SyncVToMte2();
++        if (realK_ != alignK_) {
++            Duplicate<gateType>(gateLocal, static_cast<gateType>(0), alignK_ * static_cast<uint32_t>(seqLen));
++            SyncVToMte2();
++        }
+         DataCopyExtParams gateInParams{static_cast<uint16_t>(seqLen), static_cast<uint32_t>(realK_ * sizeof(gateType)),
+                                        static_cast<uint32_t>((NV_ - 1) * realK_ * sizeof(gateType)), 0, 0};
+         DataCopyPadExtParams<gateType> gatePadParams{true, 0, static_cast<uint8_t>(alignK_ - realK_),
+@@ -535,22 +545,33 @@ private:
+         PipeBarrier<PIPE_V>();
+     }
+ 
+-    __aicore__ inline void CopyInQKVGate(uint64_t vOffset, uint64_t qkOffset, uint64_t gateOffset, int32_t seqLen,
+-                                         uint64_t head)
++    __aicore__ inline void CopyInQKVGate(uint64_t qOffset, uint64_t kOffset, uint64_t vOffset,
++                                         uint64_t gateOffset, int32_t seqLen, uint64_t head)
+     {
+         LocalTensor<inType> qLocal = qInQueue_.AllocTensor<inType>();
+         LocalTensor<inType> kLocal = kInQueue_.AllocTensor<inType>();
+         LocalTensor<inType> vLocal = vInQueue_.AllocTensor<inType>();
+ 
+-        DataCopyExtParams qkInParams{static_cast<uint16_t>(seqLen), static_cast<uint32_t>(realK_ * sizeof(inType)),
+-                                     static_cast<uint32_t>((NK_ - 1) * realK_ * sizeof(inType)), 0, 0};
++        uint32_t qSrcStride = (seqLen > 1 && queryTokenStride_ > realK_) ?
++                                  static_cast<uint32_t>((queryTokenStride_ - realK_) * sizeof(inType)) :
++                                  0;
++        uint32_t kSrcStride = (seqLen > 1 && keyTokenStride_ > realK_) ?
++                                  static_cast<uint32_t>((keyTokenStride_ - realK_) * sizeof(inType)) :
++                                  0;
++        uint32_t vSrcStride = (seqLen > 1 && valueTokenStride_ > realV_) ?
++                                  static_cast<uint32_t>((valueTokenStride_ - realV_) * sizeof(inType)) :
++                                  0;
++        DataCopyExtParams qInParams{static_cast<uint16_t>(seqLen), static_cast<uint32_t>(realK_ * sizeof(inType)),
++                                    qSrcStride, 0, 0};
++        DataCopyExtParams kInParams{static_cast<uint16_t>(seqLen), static_cast<uint32_t>(realK_ * sizeof(inType)),
++                                    kSrcStride, 0, 0};
+         DataCopyExtParams vInParams{static_cast<uint16_t>(seqLen), static_cast<uint32_t>(realV_ * sizeof(inType)),
+-                                    static_cast<uint32_t>((NV_ - 1) * realV_ * sizeof(inType)), 0, 0};
++                                    vSrcStride, 0, 0};
+         DataCopyPadExtParams<inType> qkPadParams{true, 0, static_cast<uint8_t>(alignK_ - realK_), 0};
+         DataCopyPadExtParams<inType> vPadParams{true, 0, static_cast<uint8_t>(alignV_ - realV_), 0};
+ 
+-        DataCopyPad(qLocal, queryGm_[qkOffset], qkInParams, qkPadParams);
+-        DataCopyPad(kLocal, keyGm_[qkOffset], qkInParams, qkPadParams);
++        DataCopyPad(qLocal, queryGm_[qOffset], qInParams, qkPadParams);
++        DataCopyPad(kLocal, keyGm_[kOffset], kInParams, qkPadParams);
+         DataCopyPad(vLocal, valueGm_[vOffset], vInParams, vPadParams);
+         qInQueue_.EnQue<inType>(qLocal);
+         kInQueue_.EnQue<inType>(kLocal);
+@@ -787,9 +808,21 @@ private:
+         AscendC::PipeBarrier<PIPE_V>();
+         Muls(deltaInUb, deltaInUb, beta_, curSingleV);
+         AscendC::PipeBarrier<PIPE_V>();
+-        Broadcast<float, 2, 1>(broadTmpInUb, deltaInUb, stateShape, deltaShape);
+-        AscendC::PipeBarrier<PIPE_V>();
+-        MatVecMul(broadTmpInUb, kInUb[curQKOffset], stateInUb, curSingleV, true);
++        if (curSingleV <= MAX_REPEAT_TIME && (alignK_ % FP32_NUM_PER_BLOCK == 0)) {
++            uint8_t brcbRep = static_cast<uint8_t>((curSingleV + FP32_NUM_PER_BLOCK - 1) / FP32_NUM_PER_BLOCK);
++            AscendC::Brcb(broadTmpInUb, deltaInUb, brcbRep, {1, 8});
++            AscendC::PipeBarrier<PIPE_V>();
++            uint8_t stateRepStride = static_cast<uint8_t>(alignK_ / FP32_NUM_PER_BLOCK);
++            for (uint32_t i = 0; i < alignK_; i += REPEAT_LENTH) {
++                uint64_t mask = Std::min(REPEAT_LENTH, alignK_ - i);
++                MulAddDst(stateInUb[i], broadTmpInUb, kInUb[curQKOffset + i], mask, curSingleV,
++                          {1, 0, 1, stateRepStride, 1, 0});
++            }
++        } else {
++            Broadcast<float, 2, 1>(broadTmpInUb, deltaInUb, stateShape, deltaShape);
++            AscendC::PipeBarrier<PIPE_V>();
++            MatVecMul(broadTmpInUb, kInUb[curQKOffset], stateInUb, curSingleV, true);
++        }
+         AscendC::PipeBarrier<PIPE_V>();
+         MatVecMul(stateInUb, qInUb[curQKOffset], broadTmpInUb, curSingleV, false);
+         AscendC::PipeBarrier<PIPE_V>();
+@@ -832,9 +865,14 @@ private:
+         LocalTensor<stateType> stateOutLocal = stateOutQueue_.DeQue<stateType>();
+         if (stateVFirst_) {
+             uint64_t stateOffset = stateOutStride0_ * stateSlot + stateOutStride1_ * head + stateOutStride2_ * vOffset;
+-            DataCopyParams stateOutParams{static_cast<uint16_t>(curSingleV),
+-                                          static_cast<uint16_t>(realK_ * sizeof(stateType)), 0, 0};
+-            DataCopyPad(finalStateGm_[stateOffset], stateOutLocal, stateOutParams);
++            if (realK_ == alignK_ && stateOutStride2_ == alignK_ && stateOutStride3_ == 1 &&
++                ((stateOffset * sizeof(stateType)) % DATA_BLOCK_BYTES == 0)) {
++                DataCopy(finalStateGm_[stateOffset], stateOutLocal, curSingleV * alignK_);
++            } else {
++                DataCopyParams stateOutParams{static_cast<uint16_t>(curSingleV),
++                                              static_cast<uint16_t>(realK_ * sizeof(stateType)), 0, 0};
++                DataCopyPad(finalStateGm_[stateOffset], stateOutLocal, stateOutParams);
++            }
+         } else {
+             uint64_t stateOffset = stateOutStride0_ * stateSlot + stateOutStride1_ * head + stateOutStride3_ * vOffset;
+             uint32_t srcStride = static_cast<uint32_t>((vStep_ - curSingleV) * sizeof(stateType) / DATA_BLOCK_BYTES);
+@@ -870,6 +908,25 @@ private:
+         }
+         betaInQueue_.FreeTensor(betaLocal);
+         PipeBarrier<PIPE_V>();
++        betaPrecomputed_ = false;
++        if (useBetaSigmoid_ && betaBatchSize <= static_cast<uint64_t>(alignK_) * vStep_) {
++            uint32_t bcnt = static_cast<uint32_t>(betaBatchSize);
++            Muls(betaInUb, betaInUb, -1.0f, bcnt);
++            PipeBarrier<PIPE_V>();
++            Exp(betaInUb, betaInUb, bcnt);
++            PipeBarrier<PIPE_V>();
++            Adds(betaInUb, betaInUb, 1.0f, bcnt);
++            PipeBarrier<PIPE_V>();
++            Duplicate(broadTmpInUb, 1.0f, bcnt);
++            PipeBarrier<PIPE_V>();
++            Div(betaInUb, broadTmpInUb, betaInUb, bcnt);
++            PipeBarrier<PIPE_V>();
++            if (allowNegEigval_) {
++                Muls(betaInUb, betaInUb, 2.0f, bcnt);
++                PipeBarrier<PIPE_V>();
++            }
++            betaPrecomputed_ = true;
++        }
+         SyncVToS();
+     }
+ 
+@@ -895,7 +952,7 @@ private:
+     __aicore__ inline float LoadBeta(uint64_t gbOffset)
+     {
+         float beta = betaInUb.GetValue(gbOffset);
+-        if (useBetaSigmoid_) {
++        if (useBetaSigmoid_ && !betaPrecomputed_) {
+             beta = SigmoidScalar(beta);
+             if (allowNegEigval_) {
+                 beta *= 2.0f;
+@@ -908,10 +965,12 @@ private:
+                                        uint64_t stateSlot, bool statePrefetched, bool hasNextHead,
+                                        uint64_t nextStateSlot, uint64_t nextHead)
+     {
+-        uint64_t vOffset = (static_cast<uint64_t>(seq0) * NV_ + head_i) * realV_;
+-        uint64_t qkOffset = (static_cast<uint64_t>(seq0) * NK_ + head_i / (NV_ / NK_)) * realK_;
++        uint64_t qkHead = head_i / (NV_ / NK_);
++        uint64_t qOffset = static_cast<uint64_t>(seq0) * queryTokenStride_ + qkHead * queryHeadStride_;
++        uint64_t kOffset = static_cast<uint64_t>(seq0) * keyTokenStride_ + qkHead * keyHeadStride_;
++        uint64_t vOffset = static_cast<uint64_t>(seq0) * valueTokenStride_ + head_i * valueHeadStride_;
+         uint64_t gateOffset = (static_cast<uint64_t>(seq0) * NV_ + head_i) * realK_;
+-        CopyInQKVGate(vOffset, qkOffset, gateOffset, static_cast<int32_t>(seq1 - seq0), head_i);
++        CopyInQKVGate(qOffset, kOffset, vOffset, gateOffset, static_cast<int32_t>(seq1 - seq0), head_i);
+         if (realV_ == 0) {
+             return false;
+         }
+@@ -1057,6 +1116,13 @@ private:
+     uint32_t realV_;
+     uint32_t stateCapacity_;
+     uint32_t ssmStateStride_;
++    uint64_t queryTokenStride_;
++    uint64_t queryHeadStride_;
++    uint64_t keyTokenStride_;
++    uint64_t keyHeadStride_;
++    uint64_t valueTokenStride_;
++    uint64_t valueHeadStride_;
++    bool betaPrecomputed_;
+     uint64_t stateInStride0_;
+     uint64_t stateInStride1_;
+     uint64_t stateInStride2_;
+diff --git a/attention/recurrent_kda/op_kernel/recurrent_kda_struct.h b/attention/recurrent_kda/op_kernel/recurrent_kda_struct.h
+index b3db33560..98aba2c1f 100644
+--- a/attention/recurrent_kda/op_kernel/recurrent_kda_struct.h
++++ b/attention/recurrent_kda/op_kernel/recurrent_kda_struct.h
+@@ -66,6 +66,12 @@ struct alignas(8) RecurrentKdaTilingData {
+     uint64_t stateOutStride1;
+     uint64_t stateOutStride2;
+     uint64_t stateOutStride3;
++    uint64_t queryTokenStride;
++    uint64_t queryHeadStride;
++    uint64_t keyTokenStride;
++    uint64_t keyHeadStride;
++    uint64_t valueTokenStride;
++    uint64_t valueHeadStride;
+ };
+ #pragma pack(pop)
+ 
