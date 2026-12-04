@@ -19,6 +19,7 @@
 
 import inspect
 import logging
+import os
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
@@ -1476,6 +1477,77 @@ class NPUModelRunner(GPUModelRunner):
             backend.full_cls_name() == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
             for backend in draft_backends
         )
+        self._skip_glm5_mtp_cpu_length_sync = self._init_glm5_mtp_cpu_length_sync()
+
+    def _init_glm5_mtp_cpu_length_sync(self) -> bool:
+        """Check whether GLM-5.3-Flash + glm5_next_mtp can safely use device lengths."""
+        if os.getenv("VLLM_ASCEND_SKIP_GLM5_MTP_CPU_SYNC", "1") == "0":
+            return False
+        spec = self.speculative_config
+        if (
+            spec is None
+            or self.speculator is None
+            or spec.method not in ("mtp", "glm5_next_mtp")
+            or spec.draft_model_config is None
+            or "Glm5NextMTPModel" not in (spec.draft_model_config.architectures or ())
+            or getattr(self.model_config.hf_text_config, "model_type", None) != "glm5_next_text"
+            or self.parallel_config.pipeline_parallel_size != 1
+            or self.parallel_config.prefill_context_parallel_size != 1
+            or self.parallel_config.decode_context_parallel_size != 1
+            or self.vllm_config.kv_transfer_config is not None
+            or self.ascend_config.sparse_kv_offload_config.enabled
+            or spec.enable_adaptive_verification
+            or getattr(self.vllm_config.attention_config, "hisparse_config", None) is not None
+        ):
+            return False
+
+        if getattr(self.speculator, "attn_architecture", None) != "SFA":
+            return False
+
+        from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
+
+        from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
+        from vllm_ascend.attention.indexer_kpool import (
+            AscendIndexerKPoolMetadataBuilder,
+            AscendIndexerKPoolTailMetadataBuilder,
+        )
+        from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
+        from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
+        from vllm_ascend.models.glm5next.recoverssm_metadata import (
+            AscendKDARecoverSSMMetadataBuilder,
+            Glm5NextRecoverSSMMetadataBuilder,
+        )
+
+        recoverssm = getattr(self.model_state, "recoverssm", None)
+        if recoverssm is not None and type(recoverssm) is not RecoverSSMState:
+            return False
+
+        supported_builders = {
+            AscendSFAMetadataBuilder,
+            AscendIndexerKPoolMetadataBuilder,
+            AscendIndexerKPoolTailMetadataBuilder,
+            AscendGDNHostMetadataBuilder,
+            Glm5NextGDNHostMetadataBuilder,
+            AscendKDARecoverSSMMetadataBuilder,
+            Glm5NextRecoverSSMMetadataBuilder,
+        }
+        all_builders = {
+            type(builder)
+            for groups in getattr(self, "attn_groups", ())
+            for group in groups
+            for builder in group.metadata_builders
+        }
+        if not all_builders or not (all_builders <= supported_builders):
+            return False
+
+        # Drain any profiling copy before the runner stops waiting on its event.
+        if getattr(self, "num_computed_tokens_stream", None) is not None:
+            self.num_computed_tokens_stream.synchronize()
+        logger.info_once(
+            "Enabled device-length fast path for GLM-5.3-Flash + glm5_next_mtp "
+            "(skipping per-step num_computed_tokens host sync)."
+        )
+        return True
 
     def _can_skip_spec_cpu_length_sync(self) -> bool:
         """Allow device lengths for supported speculative-decoding paths."""
@@ -1487,6 +1559,9 @@ class NPUModelRunner(GPUModelRunner):
 
         model_can_skip = getattr(getattr(self, "model_state", None), "can_skip_spec_cpu_length_sync", None)
         if callable(model_can_skip) and model_can_skip() is True:
+            return True
+
+        if getattr(self, "_skip_glm5_mtp_cpu_length_sync", False):
             return True
 
         spec = self.speculative_config

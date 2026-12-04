@@ -334,6 +334,18 @@ def weak_ref_workspaces(params):
         params.workspaces[num_tokens] = weak_ref_tensors(params.workspaces[num_tokens])
 
 
+def needs_full_graph_param_update(attn_backend, vllm_config) -> bool:
+    """Return False when the attention backend's full-graph update is a no-op."""
+    if use_updatable_graph(attn_backend):
+        return False
+
+    from vllm.config import set_current_vllm_config
+
+    with set_current_vllm_config(vllm_config):
+        impl_cls = attn_backend.get_impl_cls()
+    return not getattr(impl_cls, "noop_graph_params_update", False)
+
+
 def update_full_graph_params(
     attn_backend,
     update_stream,

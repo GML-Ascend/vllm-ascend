@@ -202,16 +202,20 @@ class DeviceInfo:
 
 
 class CpuAlloc:
-    def __init__(self, rank_id: int, npu_id: int):
+    def __init__(self, rank_id: int, npu_id: int, *, is_tp_rank0: bool = False):
         self.rank_id = rank_id
         self.device_info: DeviceInfo = DeviceInfo()
         self.current_npu = npu_id
+        self.is_tp_rank0 = is_tp_rank0
         self.cpu_node: dict[int, int] = {}
         self.numa_to_cpu_map: dict[int, list[int]] = defaultdict(list)
         self.npu_cpu_pool: dict[int, list[int]] = {}
         self.assign_main: dict[int, list[int]] = {}
+        self.assign_dispatch: dict[int, list[int]] = {}
+        self.assign_hccl: dict[int, list[int]] = {}
         self.assign_acl: dict[int, list[int]] = {}
         self.assign_rel: dict[int, list[int]] = {}
+        self.assign_service: dict[int, list[int]] = {}
         self.uvb_cpu_pool: list[int] = []
 
     @staticmethod
@@ -236,10 +240,12 @@ class CpuAlloc:
                 key = "acl_thread"
             elif "release_thread" in line:
                 key = "release_thread"
+            elif "hccl" in line.lower():
+                key = "hccl_thread"
             else:
                 continue
             if main_pid not in threads_map:
-                threads_map[main_pid] = {"acl_thread": [], "release_thread": []}
+                threads_map[main_pid] = {"acl_thread": [], "release_thread": [], "hccl_thread": []}
             threads_map[main_pid][key].append(sub_pid)
         return threads_map
 
@@ -526,9 +532,13 @@ class CpuAlloc:
     def _reserve_irq_cpus() -> bool:
         return get_current_hardware_profile().supports(HardwareCapability.IRQ_CPU_RESERVATION)
 
-    @staticmethod
-    def _min_cpus_per_npu() -> int:
-        if CpuAlloc._reserve_irq_cpus():
+    @classmethod
+    def _can_bind_npu_irq(cls) -> bool:
+        return cls._reserve_irq_cpus() and os.access("/proc/irq", os.W_OK)
+
+    @classmethod
+    def _min_cpus_per_npu(cls) -> int:
+        if cls._can_bind_npu_irq():
             return MIN_CPUS_PER_NPU
         return MIN_CPUS_PER_NPU_WITHOUT_IRQ
 
@@ -597,27 +607,56 @@ class CpuAlloc:
 
     def _allocate_ascend_950_roles(self) -> None:
         self.assign_main = {npu: cpu_pool for npu, cpu_pool in self.npu_cpu_pool.items()}
+        self.assign_dispatch = {npu: [] for npu in self.npu_cpu_pool}
+        self.assign_hccl = {npu: [] for npu in self.npu_cpu_pool}
         self.assign_acl = {npu: [] for npu in self.npu_cpu_pool}
         self.assign_rel = {npu: [] for npu in self.npu_cpu_pool}
+        self.assign_service = {npu: [] for npu in self.npu_cpu_pool}
 
     def _allocate_default_roles(self) -> None:
-        reserve_irq_cpus = self._reserve_irq_cpus()
+        can_bind_irq = self._can_bind_npu_irq()
         min_cpus_per_npu = self._min_cpus_per_npu()
+        isolate_main = os.getenv("VLLM_ASCEND_ISOLATE_MAIN_THREAD", "1") != "0"
         for npu, cpu_pool in self.npu_cpu_pool.items():
-            if len(cpu_pool) >= min_cpus_per_npu:
-                if reserve_irq_cpus:
-                    main = cpu_pool[2:-2]
-                else:
-                    main = cpu_pool[:-2]
-                acl = [cpu_pool[-2]]
-                rel = [cpu_pool[-1]]
-            else:
+            if len(cpu_pool) < min_cpus_per_npu:
                 raise RuntimeError(
                     f"The number of CPUs is insufficient. Each NPU requires at least {min_cpus_per_npu} CPUs."
                 )
+            acl = [cpu_pool[-2]]
+            rel = [cpu_pool[-1]]
+            if can_bind_irq:
+                service: list[int] = []
+                avail = cpu_pool[2:-2]
+            elif len(cpu_pool) >= 6:
+                # /proc/irq is not writable (e.g. container): repurpose the 2
+                # NUMA-local front cores for non-worker service/EngineCore procs
+                # instead of leaving them unallocated or letting EngineCore
+                # preempt worker cores.
+                service = cpu_pool[0:2]
+                avail = cpu_pool[2:-2]
+            else:
+                service = []
+                avail = cpu_pool[:-2]
+
+            if isolate_main and len(avail) >= 3:
+                dispatch = [avail[0]]
+                hccl = [avail[1]]
+                main = avail[2:]
+            elif isolate_main and len(avail) == 2:
+                dispatch = [avail[0]]
+                hccl = []
+                main = avail[1:]
+            else:
+                dispatch = []
+                hccl = []
+                main = avail
+
             self.assign_main[npu] = main
+            self.assign_dispatch[npu] = dispatch
+            self.assign_hccl[npu] = hccl
             self.assign_acl[npu] = acl
             self.assign_rel[npu] = rel
+            self.assign_service[npu] = service
 
     def print_plan(self) -> None:
         logger.info("The CPU allocation plan is as follows:")
@@ -631,10 +670,22 @@ class CpuAlloc:
         logger.info("Ascend 950 NPU%s: worker=[%s]", current_npu, main)
 
     def _print_default_plan(self, current_npu: int) -> None:
+        dispatch = " ".join(map(str, self.assign_dispatch.get(current_npu, [])))
+        hccl = " ".join(map(str, self.assign_hccl.get(current_npu, [])))
         main = " ".join(map(str, self.assign_main[current_npu]))
         acl = " ".join(map(str, self.assign_acl[current_npu]))
         rel = str(self.assign_rel[current_npu]) if self.assign_rel[current_npu] else ""
-        logger.info("NPU%s: main=[%s]  acl=[%s]  release=[%s]", current_npu, main, acl, rel)
+        service = " ".join(map(str, self.assign_service.get(current_npu, [])))
+        logger.info(
+            "NPU%s: dispatch=[%s]  hccl=[%s]  main=[%s]  acl=[%s]  release=[%s]  service=[%s]",
+            current_npu,
+            dispatch,
+            hccl,
+            main,
+            acl,
+            rel,
+            service,
+        )
 
     def bind_memory(self, pid: str, npu: int) -> None:
         def _get_npu_numa_node(npu_id: int) -> int | None:
@@ -676,15 +727,45 @@ class CpuAlloc:
             return
         self._bind_default_threads()
 
+    def _bind_parent_engine_core(self) -> None:
+        service_cpus = self.assign_service.get(self.current_npu, [])
+        if not self.is_tp_rank0 or not service_cpus:
+            return
+        try:
+            parent = psutil.Process().parent()
+            if parent is None or parent.pid <= 1:
+                return
+            proc_name = parent.name().lower()
+            cmdline = " ".join(parent.cmdline()).lower()
+            if "enginecore" not in proc_name and "enginecore" not in cmdline:
+                return
+            self.bind(str(parent.pid), service_cpus, True)
+            logger.info(
+                "NPU%s: pinned parent EngineCore pid=%s -> service=[%s]",
+                self.current_npu,
+                parent.pid,
+                " ".join(map(str, service_cpus)),
+            )
+        except Exception as exc:
+            logger.debug("Skipping parent EngineCore CPU binding for NPU%s: %s", self.current_npu, exc)
+
     def _bind_default_threads(self) -> None:
         thread_message, _ = execute_command(["ps", "-Te"])
         threads_map = self.get_threads_map(thread_message)
         main_pid = str(psutil.Process().pid)
         self.bind(main_pid, self.assign_main[self.current_npu], True)
+        if self.assign_dispatch.get(self.current_npu):
+            # Isolate the worker's Python main dispatch thread onto its own core
+            # so background/ZMQ/OpenMP/CANN sub-threads do not preempt step launch.
+            self.bind(main_pid, self.assign_dispatch[self.current_npu], False)
         for thread_id in threads_map.get(main_pid, {}).get("acl_thread", []):
             self.bind(thread_id, self.assign_acl[self.current_npu], False)
         for thread_id in threads_map.get(main_pid, {}).get("release_thread", []):
             self.bind(thread_id, self.assign_rel[self.current_npu], False)
+        if self.assign_hccl.get(self.current_npu):
+            for thread_id in threads_map.get(main_pid, {}).get("hccl_thread", []):
+                self.bind(thread_id, self.assign_hccl[self.current_npu], False)
+        self._bind_parent_engine_core()
 
     def bind_ascend_950_threads(self) -> None:
         main_pid = str(psutil.Process().pid)
@@ -795,9 +876,9 @@ class CpuAlloc:
         self.bind_npu_irq()
 
 
-def bind_cpus(rank_id: int, npu_id: int, *, migrate_memory: bool = True) -> None:
+def bind_cpus(rank_id: int, npu_id: int, *, migrate_memory: bool = True, is_tp_rank0: bool = False) -> None:
     if not is_arm_cpu():
         logger.info("CPU binding skipped: non-ARM CPU detected.")
         return
-    binder = CpuAlloc(rank_id, npu_id=npu_id)
+    binder = CpuAlloc(rank_id, npu_id=npu_id, is_tp_rank0=is_tp_rank0)
     binder.run_all(migrate_memory=migrate_memory)

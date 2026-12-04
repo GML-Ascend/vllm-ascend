@@ -805,6 +805,8 @@ class AscendDSAV41Impl:
         )
         return output
 
+    noop_graph_params_update: bool = True
+
     @staticmethod
     def update_graph_params(*args, **kwargs):
         """V4.1 owns stable metadata buffers; no backend pointer patch is needed."""

@@ -1101,6 +1101,8 @@ class AscendSFAImpl(MLAAttentionImpl):
     def runtime_has_indexer(self) -> bool:
         return self.has_indexer and not getattr(self, "skip_indexer_pre_process", False)
 
+    noop_graph_params_update: bool = True
+
     @staticmethod
     def update_graph_params(
         update_stream,

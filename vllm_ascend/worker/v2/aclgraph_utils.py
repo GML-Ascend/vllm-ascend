@@ -38,6 +38,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.compilation.acl_graph import (
+    needs_full_graph_param_update,
     set_graph_params,
     update_full_graph_params,
 )
@@ -118,6 +119,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
+        self._graph_param_update_cache: dict[Any, bool] = {}
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
         if super().needs_capture():
@@ -159,6 +161,15 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 metadata.finish_replay()
 
     def _graph_relay(self, attn_backend, desc, num_tokens, attn_metadata):
+        needs_update = self._graph_param_update_cache.get(attn_backend)
+        if needs_update is None:
+            needs_update = needs_full_graph_param_update(attn_backend, self.vllm_config)
+            self._graph_param_update_cache[attn_backend] = needs_update
+        if not needs_update:
+            ret = super().run_fullgraph(desc)
+            logger.info_once("ACL graph replay is active for the V2 target model (logged once).")
+            return ret
+
         self.update_stream.wait_stream(torch.npu.current_stream())
         ret = super().run_fullgraph(desc)
 

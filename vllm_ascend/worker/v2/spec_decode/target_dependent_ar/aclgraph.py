@@ -22,6 +22,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, select_moe_comm_method
 from vllm_ascend.compilation.acl_graph import (
+    needs_full_graph_param_update,
     set_draft_graph_params,
     set_draft_graph_prefill_params,
     update_full_graph_params,
@@ -207,6 +208,18 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             return self._graph_replay(desc, attn_backend, num_tokens, draft_vllm_config, draft_attn_metadatas)
 
     def _graph_replay(self, desc, attn_backend, num_tokens, draft_vllm_config, draft_attn_metadatas):
+        cache = getattr(self, "_graph_param_update_cache", None)
+        if cache is None:
+            cache = {}
+            self._graph_param_update_cache = cache
+        needs_update = cache.get(attn_backend)
+        if needs_update is None:
+            assert attn_backend is not None, "Speculator attention backend is not initialized"
+            needs_update = needs_full_graph_param_update(attn_backend, draft_vllm_config)
+            cache[attn_backend] = needs_update
+        if not needs_update:
+            return super().run_fullgraph(desc)
+
         self.update_stream.wait_stream(torch.npu.current_stream())
         ret = super().run_fullgraph(desc)
         # Mirror vLLM's DP graph-replay token-count metadata.

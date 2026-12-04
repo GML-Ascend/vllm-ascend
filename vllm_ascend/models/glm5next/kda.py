@@ -105,6 +105,12 @@ class Glm5NextPCPMetadataMixin:
 
 
 class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMetadataBuilder):
+    @classmethod
+    def _supports_update_block_table_cls(cls) -> bool:
+        # At pcp_size == 1 (enforced by parent __init__), _attach_pcp_permutation is
+        # a no-op and the decode layout is identical to AscendGDNHostMetadataBuilder.
+        return True
+
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)

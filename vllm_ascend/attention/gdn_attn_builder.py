@@ -425,6 +425,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             return None
         return 1 + spec_config.num_speculative_tokens
 
+    @classmethod
+    def _supports_update_block_table_cls(cls) -> bool:
+        return cls in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -442,7 +446,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         if getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0) and not self._ascend_gdn_checkpoints:
             raise ValueError("Internal GDN checkpoint specs require Ascend-owned checkpoint-capable layers")
         self.supports_update_block_table = (
-            type(self) in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
+            self._supports_update_block_table_cls()
             # Checkpoint offsets are masked against each group's actual state pages.
             and not self._ascend_gdn_checkpoints
             and vllm_config.parallel_config.prefill_context_parallel_size == 1

@@ -1167,6 +1167,7 @@ class NPUWorker(GPUWorker):
                     self.local_rank,
                     npu_id=current_platform.device_id_to_physical_device_id(self.local_rank),
                     migrate_memory=not (engram_config is not None and engram_config.cpu_offload),
+                    is_tp_rank0=(self.rank == 0),
                 )
             except Exception as e:
                 logger.warning("Bind cpus failed in rank%s: %s Skip binding cpu.", self.local_rank, e)

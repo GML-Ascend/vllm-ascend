@@ -415,8 +415,17 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         local_query_lens = local_lens[active]
         # The slice's last covered row of each request keeps its global
         # visible token count; earlier rows follow from CANN's causal mask.
-        local_visible = seq_lens_cpu[active] - (query_lens_cpu[active] - local_stops[active]).clamp(min=0)
+        # Compute local_visible from device seq_lens rather than seq_lens_cpu,
+        # because seq_lens_cpu may be an optimistic upper bound when async
+        # spec-decode skips host length synchronization.
         active_indices = torch.nonzero(active, as_tuple=False).flatten()
+        active_indices_dev = active_indices.to(common_attn_metadata.seq_lens.device)
+        tail_trim_dev = (query_lens_cpu[active] - local_stops[active]).clamp(min=0).to(
+            device=common_attn_metadata.seq_lens.device, dtype=torch.int64
+        )
+        local_visible_dev = (
+            common_attn_metadata.seq_lens[:num_reqs].index_select(0, active_indices_dev).to(torch.int64) - tail_trim_dev
+        )
         block_table = common_attn_metadata.block_table_tensor[:num_reqs].index_select(
             0, active_indices.to(common_attn_metadata.block_table_tensor.device)
         )
@@ -426,8 +435,8 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             sizes=sizes,
             positions=common_attn_metadata.positions[start:stop],
             cum_query_lens=torch.cumsum(local_query_lens, dim=0).to(self.device),
-            seq_lens=(local_visible // self.compress_ratio).to(self.device),
-            pool_tail=(local_visible % self.compress_ratio).to(self.device),
+            seq_lens=(local_visible_dev // self.compress_ratio).to(self.device),
+            pool_tail=(local_visible_dev % self.compress_ratio).to(self.device),
             block_table=block_table,
         )
 
