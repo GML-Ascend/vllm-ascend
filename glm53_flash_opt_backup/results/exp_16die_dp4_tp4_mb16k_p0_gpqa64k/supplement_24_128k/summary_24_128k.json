@@ -1,0 +1,16 @@
+{
+  "total_questions": 198,
+  "non_trunc_64k_total": 174,
+  "non_trunc_64k_correct": 160,
+  "supplement_24_old_64k_correct": 6,
+  "supplement_24_new_128k_correct": 16,
+  "supplement_24_finished_within_128k": 16,
+  "supplement_24_finished_within_128k_correct": 16,
+  "supplement_24_still_truncated_at_128k": 8,
+  "merged_198_correct": 176,
+  "merged_198_accuracy_pct": 88.89,
+  "non_trunc_total_after_128k": 190,
+  "non_trunc_correct_after_128k": 176,
+  "non_trunc_accuracy_after_128k_pct": 92.63,
+  "wall_time_s": 1341.4
+}

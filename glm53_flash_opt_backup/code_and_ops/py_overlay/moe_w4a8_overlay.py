@@ -54,7 +54,6 @@ def patch_w8a8_dynamic(mod) -> None:
     orig_apply_gmm1_act = cls.apply_gmm1_act_quant
     orig_apply_gmm1 = cls.apply_gmm1
     orig_apply_gmm2 = cls.apply_gmm2
-    orig_get_eplb = getattr(cls, "get_eplb_weight_views", None)
 
     _logged = [False]
     _layer_cnt = [0]
@@ -75,6 +74,7 @@ def patch_w8a8_dynamic(mod) -> None:
             or w2 is None
             or w13.dtype != torch.int8
             or getattr(self, "quant_type", None) != QuantType.W8A8
+            or getattr(self, "use_expert_weight_list", False)
         ):
             return orig_process(self, layer)
 
@@ -99,13 +99,6 @@ def patch_w8a8_dynamic(mod) -> None:
         layer.cann_mega_moe_w2_weight_scale_list = w2_s_list
         layer.cann_mega_moe_w13_scale_bias_list = w13_b_list
         layer.cann_mega_moe_w2_scale_bias_list = w2_b_list
-        if getattr(self, "use_expert_weight_list", False):
-            layer.w13_weight_list = w13_w_list
-            layer.w2_weight_list = w2_w_list
-            layer.w13_weight_scale_list = w13_s_list
-            layer.w2_weight_scale_list = w2_s_list
-            layer.w13_scale_bias_list = w13_b_list
-            layer.w2_scale_bias_list = w2_b_list
         layer._online_w4a8 = True
 
         for attr in (
@@ -202,20 +195,5 @@ def patch_w8a8_dynamic(mod) -> None:
     cls.get_fused_mc2_weights = patched_get_fused
     cls.apply_gmm1_act_quant = patched_apply_gmm1_act_quant
     cls.apply_gmm1 = patched_apply_gmm1
-    def patched_get_eplb_weight_views(layer):
-        if getattr(layer, "_online_w4a8", False):
-            return [
-                layer.w13_weight_list,
-                layer.w2_weight_list,
-                layer.w13_weight_scale_list,
-                layer.w2_weight_scale_list,
-                layer.w13_scale_bias_list,
-                layer.w2_scale_bias_list,
-            ]
-        if orig_get_eplb is not None:
-            return orig_get_eplb(layer)
-        raise AttributeError("orig_get_eplb not available")
-
     cls.apply_gmm2 = patched_apply_gmm2
-    cls.get_eplb_weight_views = staticmethod(patched_get_eplb_weight_views)
     cls._w4a8_patched = True

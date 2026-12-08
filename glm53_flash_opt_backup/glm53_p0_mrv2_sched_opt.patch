@@ -1,0 +1,830 @@
+﻿From 397f70e0a399354d98a1c5ce64fa6e79ebab62d1 Mon Sep 17 00:00:00 2001
+From: OrangePure <56384135+OrangePure@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:45:32 +0800
+Subject: [PATCH] perf(glm5next): add P0 MRv2 scheduling, GDN cache, SFA
+ replay, and CPU binding opts
+
+---
+ tests/ut/models/test_glm53_p0_sched_opts.py   | 291 ++++++++++++++++++
+ vllm_ascend/attention/dsa_v41.py              |   2 +
+ vllm_ascend/attention/gdn_attn_builder.py     |   6 +-
+ vllm_ascend/attention/indexer_kpool.py        |  15 +-
+ vllm_ascend/attention/sfa_v1.py               |   2 +
+ vllm_ascend/compilation/acl_graph.py          |  12 +
+ vllm_ascend/cpu_binding.py                    | 115 ++++++-
+ vllm_ascend/models/glm5next/kda.py            |   6 +
+ vllm_ascend/worker/v2/aclgraph_utils.py       |  11 +
+ vllm_ascend/worker/v2/model_runner.py         |  75 +++++
+ .../target_dependent_ar/aclgraph.py           |  13 +
+ vllm_ascend/worker/worker.py                  |   1 +
+ 12 files changed, 528 insertions(+), 21 deletions(-)
+ create mode 100644 tests/ut/models/test_glm53_p0_sched_opts.py
+
+diff --git a/tests/ut/models/test_glm53_p0_sched_opts.py b/tests/ut/models/test_glm53_p0_sched_opts.py
+new file mode 100644
+index 0000000..703bc10
+--- /dev/null
++++ b/tests/ut/models/test_glm53_p0_sched_opts.py
+@@ -0,0 +1,291 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Unit tests for GLM-5.3-Flash P0 MRv2 scheduling optimizations."""
++
++import ast
++import os
++import sys
++import types
++from pathlib import Path
++from unittest.mock import MagicMock, patch
++
++REPO_ROOT = Path(__file__).resolve().parents[3]
++
++
++def _load_cpu_binding_module():
++    """Import cpu_binding standalone without requiring vllm/torch_npu on dev host."""
++    try:
++        from vllm_ascend import cpu_binding
++
++        return cpu_binding
++    except Exception:
++        pass
++
++    # Lightweight stub for offline static/unit verification without NPU packages.
++    fake_vllm = types.ModuleType("vllm")
++    fake_logger_mod = types.ModuleType("vllm.logger")
++    fake_logger_mod.logger = MagicMock()
++    fake_vllm.logger = fake_logger_mod
++
++    fake_pkg = types.ModuleType("vllm_ascend")
++    fake_pkg.__path__ = [str(REPO_ROOT / "vllm_ascend")]
++    fake_dev = types.ModuleType("vllm_ascend.device")
++    fake_hp = types.ModuleType("vllm_ascend.device.hardware_profile")
++
++    class _CPUBindingMode:
++        TOPO_AFFINITY = types.SimpleNamespace(value="topo_affinity")
++        GLOBAL_SLICE = types.SimpleNamespace(value="global_slice")
++
++    class _DeviceAddressingMode:
++        DUAL_CHIP_CARD = "dual_chip_card"
++
++    class _HardwareCapability:
++        CLUSTER_CPU_TOPOLOGY = "cluster_cpu_topology"
++        IRQ_CPU_RESERVATION = "irq_cpu_reservation"
++
++    fake_profile = types.SimpleNamespace(
++        cpu_binding_mode=_CPUBindingMode.GLOBAL_SLICE,
++        device_addressing_mode=_DeviceAddressingMode.DUAL_CHIP_CARD,
++        supports=lambda cap: cap == _HardwareCapability.IRQ_CPU_RESERVATION,
++    )
++    fake_hp.CPUBindingMode = _CPUBindingMode
++    fake_hp.DeviceAddressingMode = _DeviceAddressingMode
++    fake_hp.HardwareCapability = _HardwareCapability
++    fake_hp.get_current_hardware_profile = lambda: fake_profile
++
++    fake_psutil = types.ModuleType("psutil")
++    fake_psutil.Process = MagicMock()
++    import re as _re
++
++    injected = {
++        "vllm": fake_vllm,
++        "vllm.logger": fake_logger_mod,
++        "vllm_ascend": fake_pkg,
++        "vllm_ascend.device": fake_dev,
++        "vllm_ascend.device.hardware_profile": fake_hp,
++        "psutil": fake_psutil,
++        "regex": _re,
++    }
++    saved = {k: sys.modules.get(k) for k in injected}
++    try:
++        sys.modules.update(injected)
++        import importlib.util
++
++        spec = importlib.util.spec_from_file_location(
++            "vllm_ascend.cpu_binding",
++            REPO_ROOT / "vllm_ascend" / "cpu_binding.py",
++        )
++        assert spec is not None and spec.loader is not None
++        mod = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(mod)
++        return mod
++    finally:
++        for k, prev in saved.items():
++            if prev is None:
++                sys.modules.pop(k, None)
++            else:
++                sys.modules[k] = prev
++
++
++def test_p0_1_ast_and_indexer_device_seq_lens():
++    """Verify P0-1 symbols exist cleanly and indexer row shard uses device seq_lens."""
++    mr_src = (REPO_ROOT / "vllm_ascend" / "worker" / "v2" / "model_runner.py").read_text(encoding="utf-8")
++    tree = ast.parse(mr_src)
++    methods = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
++    assert "_init_glm5_mtp_cpu_length_sync" in methods
++    assert "_can_skip_spec_cpu_length_sync" in methods
++    assert "_skip_glm5_mtp_cpu_length_sync" in mr_src
++
++    ik_src = (REPO_ROOT / "vllm_ascend" / "attention" / "indexer_kpool.py").read_text(encoding="utf-8")
++    ast.parse(ik_src)
++    assert "local_visible_dev" in ik_src
++    assert "common_attn_metadata.seq_lens[:num_reqs].index_select" in ik_src
++    assert "seq_lens=(local_visible_dev // self.compress_ratio)" in ik_src
++    assert "pool_tail=(local_visible_dev % self.compress_ratio)" in ik_src
++
++
++def test_p0_2_gdn_builder_subclass_hook():
++    """Verify P0-2 only enables supports_update_block_table for GLM-5.3-Flash KDA host builder."""
++    gdn_src = (REPO_ROOT / "vllm_ascend" / "attention" / "gdn_attn_builder.py").read_text(encoding="utf-8")
++    kda_src = (REPO_ROOT / "vllm_ascend" / "models" / "glm5next" / "kda.py").read_text(encoding="utf-8")
++    gdn_tree = ast.parse(gdn_src)
++    kda_tree = ast.parse(kda_src)
++
++    base_cls = next(
++        n for n in gdn_tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendGDNAttentionMetadataBuilder"
++    )
++    base_methods = {n.name for n in base_cls.body if isinstance(n, ast.FunctionDef)}
++    assert "_supports_update_block_table_cls" in base_methods
++
++    host_cls = next(
++        n for n in gdn_tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendGDNHostMetadataBuilder"
++    )
++    host_methods = {n.name for n in host_cls.body if isinstance(n, ast.FunctionDef)}
++    assert "_supports_update_block_table_cls" not in host_methods
++
++    glm_cls = next(
++        n for n in kda_tree.body if isinstance(n, ast.ClassDef) and n.name == "Glm5NextGDNHostMetadataBuilder"
++    )
++    glm_methods = {n.name for n in glm_cls.body if isinstance(n, ast.FunctionDef)}
++    assert "_supports_update_block_table_cls" in glm_methods
++
++
++def test_p0_3_sfa_noop_graph_replay_fast_path():
++    """Verify P0-3 marks SFA/DSA_V41 no-op and fast-paths both target and draft ACLGraph replay."""
++    for rel in (
++        "vllm_ascend/attention/sfa_v1.py",
++        "vllm_ascend/attention/dsa_v41.py",
++    ):
++        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
++        ast.parse(src)
++        assert "noop_graph_params_update: bool = True" in src
++
++    acl_graph_src = (REPO_ROOT / "vllm_ascend" / "compilation" / "acl_graph.py").read_text(encoding="utf-8")
++    assert "def needs_full_graph_param_update(" in acl_graph_src
++
++    for rel in (
++        "vllm_ascend/worker/v2/aclgraph_utils.py",
++        "vllm_ascend/worker/v2/spec_decode/target_dependent_ar/aclgraph.py",
++    ):
++        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
++        ast.parse(src)
++        assert "needs_full_graph_param_update(" in src
++        assert "_graph_param_update_cache" in src
++
++
++def test_p0_4_cpu_binding_roles_and_isolation():
++    """Verify P0-4 CPU role split, main/HCCL isolation, IRQ fallback, and parent EngineCore pinning."""
++    cb = _load_cpu_binding_module()
++
++    # 1. Thread map parses acl_thread, release_thread, and hccl threads
++    ps_out = (
++        "100 100 main\n"
++        "100 101 acl_thread\n"
++        "100 102 release_thread\n"
++        "100 103 HCCL_RecvThread\n"
++        "100 104 hccl_comm_0\n"
++    )
++    tmap = cb.CpuAlloc.get_threads_map(ps_out)
++    assert tmap["100"]["acl_thread"] == ["101"]
++    assert tmap["100"]["release_thread"] == ["102"]
++    assert tmap["100"]["hccl_thread"] == ["103", "104"]
++
++    # 2. Container (/proc/irq NOT writable) with 40 CPUs/NPU (640 cores / 16 dies)
++    alloc = object.__new__(cb.CpuAlloc)
++    alloc.rank_id = 0
++    alloc.current_npu = 0
++    alloc.is_tp_rank0 = True
++    alloc.npu_cpu_pool = {0: list(range(0, 40))}
++    alloc.assign_main = {}
++    alloc.assign_dispatch = {}
++    alloc.assign_hccl = {}
++    alloc.assign_acl = {}
++    alloc.assign_rel = {}
++    alloc.assign_service = {}
++
++    with (
++        patch.object(cb.os, "access", return_value=False),
++        patch.dict(os.environ, {"VLLM_ASCEND_ISOLATE_MAIN_THREAD": "1"}),
++    ):
++        alloc._allocate_default_roles()
++
++    assert alloc.assign_service[0] == [0, 1]
++    assert alloc.assign_dispatch[0] == [2]
++    assert alloc.assign_hccl[0] == [3]
++    assert alloc.assign_main[0] == list(range(4, 38))
++    assert alloc.assign_acl[0] == [38]
++    assert alloc.assign_rel[0] == [39]
++    all_assigned = (
++        alloc.assign_service[0]
++        + alloc.assign_dispatch[0]
++        + alloc.assign_hccl[0]
++        + alloc.assign_main[0]
++        + alloc.assign_acl[0]
++        + alloc.assign_rel[0]
++    )
++    assert sorted(all_assigned) == list(range(0, 40))
++
++    # Verify _bind_default_threads order and parent EngineCore pinning
++    bind_calls = []
++    fake_parent = MagicMock()
++    fake_parent.pid = 50
++    fake_parent.name.return_value = "VLLM::EngineCore"
++    fake_parent.cmdline.return_value = ["python", "EngineCore"]
++    fake_self_proc = MagicMock()
++    fake_self_proc.pid = 100
++    fake_self_proc.parent.return_value = fake_parent
++
++    with (
++        patch.object(cb, "execute_command", return_value=(ps_out, 0)),
++        patch.object(cb.psutil, "Process", return_value=fake_self_proc),
++        patch.object(alloc, "bind", side_effect=lambda pid, cpus, sub: bind_calls.append((pid, list(cpus), sub))),
++    ):
++        alloc._bind_default_threads()
++
++    assert bind_calls[0] == ("100", list(range(4, 38)), True)
++    assert bind_calls[1] == ("100", [2], False)
++    assert bind_calls[2] == ("101", [38], False)
++    assert bind_calls[3] == ("102", [39], False)
++    assert bind_calls[4] == ("103", [3], False)
++    assert bind_calls[5] == ("104", [3], False)
++    assert bind_calls[6] == ("50", [0, 1], True)
++
++    # Non-TP0 worker must NOT re-pin parent EngineCore
++    bind_calls.clear()
++    alloc.is_tp_rank0 = False
++    with (
++        patch.object(cb, "execute_command", return_value=(ps_out, 0)),
++        patch.object(cb.psutil, "Process", return_value=fake_self_proc),
++        patch.object(alloc, "bind", side_effect=lambda pid, cpus, sub: bind_calls.append((pid, list(cpus), sub))),
++    ):
++        alloc._bind_default_threads()
++    assert all(call[0] != "50" for call in bind_calls)
++
++    # 3. Small container (/proc/irq NOT writable, 4 CPUs/NPU) reclaims IRQ cores cleanly
++    alloc_small = object.__new__(cb.CpuAlloc)
++    alloc_small.npu_cpu_pool = {0: [0, 1, 2, 3]}
++    alloc_small.assign_main = {}
++    alloc_small.assign_dispatch = {}
++    alloc_small.assign_hccl = {}
++    alloc_small.assign_acl = {}
++    alloc_small.assign_rel = {}
++    alloc_small.assign_service = {}
++    with (
++        patch.object(cb.os, "access", return_value=False),
++        patch.dict(os.environ, {"VLLM_ASCEND_ISOLATE_MAIN_THREAD": "1"}),
++    ):
++        alloc_small._allocate_default_roles()
++    assert alloc_small.assign_service[0] == []
++    assert alloc_small.assign_dispatch[0] == [0]
++    assert alloc_small.assign_hccl[0] == []
++    assert alloc_small.assign_main[0] == [1]
++    assert alloc_small.assign_acl[0] == [2]
++    assert alloc_small.assign_rel[0] == [3]
++
++    # 4. Bare-metal (/proc/irq writable) preserves front 2 cores for IRQ binding
++    alloc_irq = object.__new__(cb.CpuAlloc)
++    alloc_irq.npu_cpu_pool = {0: list(range(0, 10))}
++    alloc_irq.assign_main = {}
++    alloc_irq.assign_dispatch = {}
++    alloc_irq.assign_hccl = {}
++    alloc_irq.assign_acl = {}
++    alloc_irq.assign_rel = {}
++    alloc_irq.assign_service = {}
++    with (
++        patch.object(cb.os, "access", return_value=True),
++        patch.dict(os.environ, {"VLLM_ASCEND_ISOLATE_MAIN_THREAD": "1"}),
++    ):
++        alloc_irq._allocate_default_roles()
++    assert alloc_irq.assign_service[0] == []
++    assert alloc_irq.assign_dispatch[0] == [2]
++    assert alloc_irq.assign_hccl[0] == [3]
++    assert alloc_irq.assign_main[0] == [4, 5, 6, 7]
++    assert alloc_irq.assign_acl[0] == [8]
++    assert alloc_irq.assign_rel[0] == [9]
++
++
++if __name__ == "__main__":
++    test_p0_1_ast_and_indexer_device_seq_lens()
++    test_p0_2_gdn_builder_subclass_hook()
++    test_p0_3_sfa_noop_graph_replay_fast_path()
++    test_p0_4_cpu_binding_roles_and_isolation()
++    print("ALL_GLM53_P0_TESTS_PASSED")
+diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
+index 31a20e8..bf0c3ee 100644
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -805,6 +805,8 @@ class AscendDSAV41Impl:
+         )
+         return output
+ 
++    noop_graph_params_update: bool = True
++
+     @staticmethod
+     def update_graph_params(*args, **kwargs):
+         """V4.1 owns stable metadata buffers; no backend pointer patch is needed."""
+diff --git a/vllm_ascend/attention/gdn_attn_builder.py b/vllm_ascend/attention/gdn_attn_builder.py
+index 2994689..219d867 100644
+--- a/vllm_ascend/attention/gdn_attn_builder.py
++++ b/vllm_ascend/attention/gdn_attn_builder.py
+@@ -425,6 +425,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
+             return None
+         return 1 + spec_config.num_speculative_tokens
+ 
++    @classmethod
++    def _supports_update_block_table_cls(cls) -> bool:
++        return cls in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
++
+     def __init__(
+         self,
+         kv_cache_spec: AttentionSpec,
+@@ -442,7 +446,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
+         if getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0) and not self._ascend_gdn_checkpoints:
+             raise ValueError("Internal GDN checkpoint specs require Ascend-owned checkpoint-capable layers")
+         self.supports_update_block_table = (
+-            type(self) in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
++            self._supports_update_block_table_cls()
+             # Checkpoint offsets are masked against each group's actual state pages.
+             and not self._ascend_gdn_checkpoints
+             and vllm_config.parallel_config.prefill_context_parallel_size == 1
+diff --git a/vllm_ascend/attention/indexer_kpool.py b/vllm_ascend/attention/indexer_kpool.py
+index b64d046..082c369 100644
+--- a/vllm_ascend/attention/indexer_kpool.py
++++ b/vllm_ascend/attention/indexer_kpool.py
+@@ -415,8 +415,17 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
+         local_query_lens = local_lens[active]
+         # The slice's last covered row of each request keeps its global
+         # visible token count; earlier rows follow from CANN's causal mask.
+-        local_visible = seq_lens_cpu[active] - (query_lens_cpu[active] - local_stops[active]).clamp(min=0)
++        # Compute local_visible from device seq_lens rather than seq_lens_cpu,
++        # because seq_lens_cpu may be an optimistic upper bound when async
++        # spec-decode skips host length synchronization.
+         active_indices = torch.nonzero(active, as_tuple=False).flatten()
++        active_indices_dev = active_indices.to(common_attn_metadata.seq_lens.device)
++        tail_trim_dev = (query_lens_cpu[active] - local_stops[active]).clamp(min=0).to(
++            device=common_attn_metadata.seq_lens.device, dtype=torch.int64
++        )
++        local_visible_dev = (
++            common_attn_metadata.seq_lens[:num_reqs].index_select(0, active_indices_dev).to(torch.int64) - tail_trim_dev
++        )
+         block_table = common_attn_metadata.block_table_tensor[:num_reqs].index_select(
+             0, active_indices.to(common_attn_metadata.block_table_tensor.device)
+         )
+@@ -426,8 +435,8 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
+             sizes=sizes,
+             positions=common_attn_metadata.positions[start:stop],
+             cum_query_lens=torch.cumsum(local_query_lens, dim=0).to(self.device),
+-            seq_lens=(local_visible // self.compress_ratio).to(self.device),
+-            pool_tail=(local_visible % self.compress_ratio).to(self.device),
++            seq_lens=(local_visible_dev // self.compress_ratio).to(self.device),
++            pool_tail=(local_visible_dev % self.compress_ratio).to(self.device),
+             block_table=block_table,
+         )
+ 
+diff --git a/vllm_ascend/attention/sfa_v1.py b/vllm_ascend/attention/sfa_v1.py
+index adcf173..d804ed9 100644
+--- a/vllm_ascend/attention/sfa_v1.py
++++ b/vllm_ascend/attention/sfa_v1.py
+@@ -1101,6 +1101,8 @@ class AscendSFAImpl(MLAAttentionImpl):
+     def runtime_has_indexer(self) -> bool:
+         return self.has_indexer and not getattr(self, "skip_indexer_pre_process", False)
+ 
++    noop_graph_params_update: bool = True
++
+     @staticmethod
+     def update_graph_params(
+         update_stream,
+diff --git a/vllm_ascend/compilation/acl_graph.py b/vllm_ascend/compilation/acl_graph.py
+index fa5d25d..71620f0 100644
+--- a/vllm_ascend/compilation/acl_graph.py
++++ b/vllm_ascend/compilation/acl_graph.py
+@@ -334,6 +334,18 @@ def weak_ref_workspaces(params):
+         params.workspaces[num_tokens] = weak_ref_tensors(params.workspaces[num_tokens])
+ 
+ 
++def needs_full_graph_param_update(attn_backend, vllm_config) -> bool:
++    """Return False when the attention backend's full-graph update is a no-op."""
++    if use_updatable_graph(attn_backend):
++        return False
++
++    from vllm.config import set_current_vllm_config
++
++    with set_current_vllm_config(vllm_config):
++        impl_cls = attn_backend.get_impl_cls()
++    return not getattr(impl_cls, "noop_graph_params_update", False)
++
++
+ def update_full_graph_params(
+     attn_backend,
+     update_stream,
+diff --git a/vllm_ascend/cpu_binding.py b/vllm_ascend/cpu_binding.py
+index 3f2bb75..9051cd3 100644
+--- a/vllm_ascend/cpu_binding.py
++++ b/vllm_ascend/cpu_binding.py
+@@ -202,16 +202,20 @@ class DeviceInfo:
+ 
+ 
+ class CpuAlloc:
+-    def __init__(self, rank_id: int, npu_id: int):
++    def __init__(self, rank_id: int, npu_id: int, *, is_tp_rank0: bool = False):
+         self.rank_id = rank_id
+         self.device_info: DeviceInfo = DeviceInfo()
+         self.current_npu = npu_id
++        self.is_tp_rank0 = is_tp_rank0
+         self.cpu_node: dict[int, int] = {}
+         self.numa_to_cpu_map: dict[int, list[int]] = defaultdict(list)
+         self.npu_cpu_pool: dict[int, list[int]] = {}
+         self.assign_main: dict[int, list[int]] = {}
++        self.assign_dispatch: dict[int, list[int]] = {}
++        self.assign_hccl: dict[int, list[int]] = {}
+         self.assign_acl: dict[int, list[int]] = {}
+         self.assign_rel: dict[int, list[int]] = {}
++        self.assign_service: dict[int, list[int]] = {}
+         self.uvb_cpu_pool: list[int] = []
+ 
+     @staticmethod
+@@ -236,10 +240,12 @@ class CpuAlloc:
+                 key = "acl_thread"
+             elif "release_thread" in line:
+                 key = "release_thread"
++            elif "hccl" in line.lower():
++                key = "hccl_thread"
+             else:
+                 continue
+             if main_pid not in threads_map:
+-                threads_map[main_pid] = {"acl_thread": [], "release_thread": []}
++                threads_map[main_pid] = {"acl_thread": [], "release_thread": [], "hccl_thread": []}
+             threads_map[main_pid][key].append(sub_pid)
+         return threads_map
+ 
+@@ -526,9 +532,13 @@ class CpuAlloc:
+     def _reserve_irq_cpus() -> bool:
+         return get_current_hardware_profile().supports(HardwareCapability.IRQ_CPU_RESERVATION)
+ 
+-    @staticmethod
+-    def _min_cpus_per_npu() -> int:
+-        if CpuAlloc._reserve_irq_cpus():
++    @classmethod
++    def _can_bind_npu_irq(cls) -> bool:
++        return cls._reserve_irq_cpus() and os.access("/proc/irq", os.W_OK)
++
++    @classmethod
++    def _min_cpus_per_npu(cls) -> int:
++        if cls._can_bind_npu_irq():
+             return MIN_CPUS_PER_NPU
+         return MIN_CPUS_PER_NPU_WITHOUT_IRQ
+ 
+@@ -597,27 +607,56 @@ class CpuAlloc:
+ 
+     def _allocate_ascend_950_roles(self) -> None:
+         self.assign_main = {npu: cpu_pool for npu, cpu_pool in self.npu_cpu_pool.items()}
++        self.assign_dispatch = {npu: [] for npu in self.npu_cpu_pool}
++        self.assign_hccl = {npu: [] for npu in self.npu_cpu_pool}
+         self.assign_acl = {npu: [] for npu in self.npu_cpu_pool}
+         self.assign_rel = {npu: [] for npu in self.npu_cpu_pool}
++        self.assign_service = {npu: [] for npu in self.npu_cpu_pool}
+ 
+     def _allocate_default_roles(self) -> None:
+-        reserve_irq_cpus = self._reserve_irq_cpus()
++        can_bind_irq = self._can_bind_npu_irq()
+         min_cpus_per_npu = self._min_cpus_per_npu()
++        isolate_main = os.getenv("VLLM_ASCEND_ISOLATE_MAIN_THREAD", "1") != "0"
+         for npu, cpu_pool in self.npu_cpu_pool.items():
+-            if len(cpu_pool) >= min_cpus_per_npu:
+-                if reserve_irq_cpus:
+-                    main = cpu_pool[2:-2]
+-                else:
+-                    main = cpu_pool[:-2]
+-                acl = [cpu_pool[-2]]
+-                rel = [cpu_pool[-1]]
+-            else:
++            if len(cpu_pool) < min_cpus_per_npu:
+                 raise RuntimeError(
+                     f"The number of CPUs is insufficient. Each NPU requires at least {min_cpus_per_npu} CPUs."
+                 )
++            acl = [cpu_pool[-2]]
++            rel = [cpu_pool[-1]]
++            if can_bind_irq:
++                service: list[int] = []
++                avail = cpu_pool[2:-2]
++            elif len(cpu_pool) >= 6:
++                # /proc/irq is not writable (e.g. container): repurpose the 2
++                # NUMA-local front cores for non-worker service/EngineCore procs
++                # instead of leaving them unallocated or letting EngineCore
++                # preempt worker cores.
++                service = cpu_pool[0:2]
++                avail = cpu_pool[2:-2]
++            else:
++                service = []
++                avail = cpu_pool[:-2]
++
++            if isolate_main and len(avail) >= 3:
++                dispatch = [avail[0]]
++                hccl = [avail[1]]
++                main = avail[2:]
++            elif isolate_main and len(avail) == 2:
++                dispatch = [avail[0]]
++                hccl = []
++                main = avail[1:]
++            else:
++                dispatch = []
++                hccl = []
++                main = avail
++
+             self.assign_main[npu] = main
++            self.assign_dispatch[npu] = dispatch
++            self.assign_hccl[npu] = hccl
+             self.assign_acl[npu] = acl
+             self.assign_rel[npu] = rel
++            self.assign_service[npu] = service
+ 
+     def print_plan(self) -> None:
+         logger.info("The CPU allocation plan is as follows:")
+@@ -631,10 +670,22 @@ class CpuAlloc:
+         logger.info("Ascend 950 NPU%s: worker=[%s]", current_npu, main)
+ 
+     def _print_default_plan(self, current_npu: int) -> None:
++        dispatch = " ".join(map(str, self.assign_dispatch.get(current_npu, [])))
++        hccl = " ".join(map(str, self.assign_hccl.get(current_npu, [])))
+         main = " ".join(map(str, self.assign_main[current_npu]))
+         acl = " ".join(map(str, self.assign_acl[current_npu]))
+         rel = str(self.assign_rel[current_npu]) if self.assign_rel[current_npu] else ""
+-        logger.info("NPU%s: main=[%s]  acl=[%s]  release=[%s]", current_npu, main, acl, rel)
++        service = " ".join(map(str, self.assign_service.get(current_npu, [])))
++        logger.info(
++            "NPU%s: dispatch=[%s]  hccl=[%s]  main=[%s]  acl=[%s]  release=[%s]  service=[%s]",
++            current_npu,
++            dispatch,
++            hccl,
++            main,
++            acl,
++            rel,
++            service,
++        )
+ 
+     def bind_memory(self, pid: str, npu: int) -> None:
+         def _get_npu_numa_node(npu_id: int) -> int | None:
+@@ -676,15 +727,45 @@ class CpuAlloc:
+             return
+         self._bind_default_threads()
+ 
++    def _bind_parent_engine_core(self) -> None:
++        service_cpus = self.assign_service.get(self.current_npu, [])
++        if not self.is_tp_rank0 or not service_cpus:
++            return
++        try:
++            parent = psutil.Process().parent()
++            if parent is None or parent.pid <= 1:
++                return
++            proc_name = parent.name().lower()
++            cmdline = " ".join(parent.cmdline()).lower()
++            if "enginecore" not in proc_name and "enginecore" not in cmdline:
++                return
++            self.bind(str(parent.pid), service_cpus, True)
++            logger.info(
++                "NPU%s: pinned parent EngineCore pid=%s -> service=[%s]",
++                self.current_npu,
++                parent.pid,
++                " ".join(map(str, service_cpus)),
++            )
++        except Exception as exc:
++            logger.debug("Skipping parent EngineCore CPU binding for NPU%s: %s", self.current_npu, exc)
++
+     def _bind_default_threads(self) -> None:
+         thread_message, _ = execute_command(["ps", "-Te"])
+         threads_map = self.get_threads_map(thread_message)
+         main_pid = str(psutil.Process().pid)
+         self.bind(main_pid, self.assign_main[self.current_npu], True)
++        if self.assign_dispatch.get(self.current_npu):
++            # Isolate the worker's Python main dispatch thread onto its own core
++            # so background/ZMQ/OpenMP/CANN sub-threads do not preempt step launch.
++            self.bind(main_pid, self.assign_dispatch[self.current_npu], False)
+         for thread_id in threads_map.get(main_pid, {}).get("acl_thread", []):
+             self.bind(thread_id, self.assign_acl[self.current_npu], False)
+         for thread_id in threads_map.get(main_pid, {}).get("release_thread", []):
+             self.bind(thread_id, self.assign_rel[self.current_npu], False)
++        if self.assign_hccl.get(self.current_npu):
++            for thread_id in threads_map.get(main_pid, {}).get("hccl_thread", []):
++                self.bind(thread_id, self.assign_hccl[self.current_npu], False)
++        self._bind_parent_engine_core()
+ 
+     def bind_ascend_950_threads(self) -> None:
+         main_pid = str(psutil.Process().pid)
+@@ -795,9 +876,9 @@ class CpuAlloc:
+         self.bind_npu_irq()
+ 
+ 
+-def bind_cpus(rank_id: int, npu_id: int, *, migrate_memory: bool = True) -> None:
++def bind_cpus(rank_id: int, npu_id: int, *, migrate_memory: bool = True, is_tp_rank0: bool = False) -> None:
+     if not is_arm_cpu():
+         logger.info("CPU binding skipped: non-ARM CPU detected.")
+         return
+-    binder = CpuAlloc(rank_id, npu_id=npu_id)
++    binder = CpuAlloc(rank_id, npu_id=npu_id, is_tp_rank0=is_tp_rank0)
+     binder.run_all(migrate_memory=migrate_memory)
+diff --git a/vllm_ascend/models/glm5next/kda.py b/vllm_ascend/models/glm5next/kda.py
+index a2100bc..0821b09 100644
+--- a/vllm_ascend/models/glm5next/kda.py
++++ b/vllm_ascend/models/glm5next/kda.py
+@@ -105,6 +105,12 @@ class Glm5NextPCPMetadataMixin:
+ 
+ 
+ class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMetadataBuilder):
++    @classmethod
++    def _supports_update_block_table_cls(cls) -> bool:
++        # At pcp_size == 1 (enforced by parent __init__), _attach_pcp_permutation is
++        # a no-op and the decode layout is identical to AscendGDNHostMetadataBuilder.
++        return True
++
+     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+         vllm_config = prepare_glm_pcp_config(vllm_config)
+         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+diff --git a/vllm_ascend/worker/v2/aclgraph_utils.py b/vllm_ascend/worker/v2/aclgraph_utils.py
+index 23a0ccf..b58017f 100644
+--- a/vllm_ascend/worker/v2/aclgraph_utils.py
++++ b/vllm_ascend/worker/v2/aclgraph_utils.py
+@@ -38,6 +38,7 @@ from vllm.v1.worker.utils import AttentionGroup
+ 
+ from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+ from vllm_ascend.compilation.acl_graph import (
++    needs_full_graph_param_update,
+     set_graph_params,
+     update_full_graph_params,
+ )
+@@ -118,6 +119,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
+         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
+         self.model_runner = model_runner
+         self.update_stream = self.model_runner.update_stream
++        self._graph_param_update_cache: dict[Any, bool] = {}
+         expert_offload.prepare_graph_capture(self, super().needs_capture)
+         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
+         if super().needs_capture():
+@@ -159,6 +161,15 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
+                 metadata.finish_replay()
+ 
+     def _graph_relay(self, attn_backend, desc, num_tokens, attn_metadata):
++        needs_update = self._graph_param_update_cache.get(attn_backend)
++        if needs_update is None:
++            needs_update = needs_full_graph_param_update(attn_backend, self.vllm_config)
++            self._graph_param_update_cache[attn_backend] = needs_update
++        if not needs_update:
++            ret = super().run_fullgraph(desc)
++            logger.info_once("ACL graph replay is active for the V2 target model (logged once).")
++            return ret
++
+         self.update_stream.wait_stream(torch.npu.current_stream())
+         ret = super().run_fullgraph(desc)
+ 
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index d6c31c7..1428828 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -19,6 +19,7 @@
+ 
+ import inspect
+ import logging
++import os
+ from collections.abc import Mapping
+ from contextlib import AbstractContextManager, contextmanager, nullcontext
+ from copy import deepcopy
+@@ -1476,6 +1477,77 @@ class NPUModelRunner(GPUModelRunner):
+             backend.full_cls_name() == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
+             for backend in draft_backends
+         )
++        self._skip_glm5_mtp_cpu_length_sync = self._init_glm5_mtp_cpu_length_sync()
++
++    def _init_glm5_mtp_cpu_length_sync(self) -> bool:
++        """Check whether GLM-5.3-Flash + glm5_next_mtp can safely use device lengths."""
++        if os.getenv("VLLM_ASCEND_SKIP_GLM5_MTP_CPU_SYNC", "1") == "0":
++            return False
++        spec = self.speculative_config
++        if (
++            spec is None
++            or self.speculator is None
++            or spec.method not in ("mtp", "glm5_next_mtp")
++            or spec.draft_model_config is None
++            or "Glm5NextMTPModel" not in (spec.draft_model_config.architectures or ())
++            or getattr(self.model_config.hf_text_config, "model_type", None) != "glm5_next_text"
++            or self.parallel_config.pipeline_parallel_size != 1
++            or self.parallel_config.prefill_context_parallel_size != 1
++            or self.parallel_config.decode_context_parallel_size != 1
++            or self.vllm_config.kv_transfer_config is not None
++            or self.ascend_config.sparse_kv_offload_config.enabled
++            or spec.enable_adaptive_verification
++            or getattr(self.vllm_config.attention_config, "hisparse_config", None) is not None
++        ):
++            return False
++
++        if getattr(self.speculator, "attn_architecture", None) != "SFA":
++            return False
++
++        from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
++
++        from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
++        from vllm_ascend.attention.indexer_kpool import (
++            AscendIndexerKPoolMetadataBuilder,
++            AscendIndexerKPoolTailMetadataBuilder,
++        )
++        from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
++        from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
++        from vllm_ascend.models.glm5next.recoverssm_metadata import (
++            AscendKDARecoverSSMMetadataBuilder,
++            Glm5NextRecoverSSMMetadataBuilder,
++        )
++
++        recoverssm = getattr(self.model_state, "recoverssm", None)
++        if recoverssm is not None and type(recoverssm) is not RecoverSSMState:
++            return False
++
++        supported_builders = {
++            AscendSFAMetadataBuilder,
++            AscendIndexerKPoolMetadataBuilder,
++            AscendIndexerKPoolTailMetadataBuilder,
++            AscendGDNHostMetadataBuilder,
++            Glm5NextGDNHostMetadataBuilder,
++            AscendKDARecoverSSMMetadataBuilder,
++            Glm5NextRecoverSSMMetadataBuilder,
++        }
++        all_builders = {
++            type(builder)
++            for groups in getattr(self, "attn_groups", ())
++            for group in groups
++            for builder in group.metadata_builders
++        }
++        if not all_builders or not (all_builders <= supported_builders):
++            return False
++
++        # Drain any profiling copy before the runner stops waiting on its event.
++        if getattr(self, "num_computed_tokens_stream", None) is not None:
++            self.num_computed_tokens_stream.synchronize()
++        logger.info_once(
++            "Enabled device-length fast path for GLM-5.3-Flash + glm5_next_mtp "
++            "(skipping per-step num_computed_tokens host sync)."
++        )
++        return True
+ 
+     def _can_skip_spec_cpu_length_sync(self) -> bool:
+         """Allow device lengths for supported speculative-decoding paths."""
+@@ -1489,6 +1561,9 @@ class NPUModelRunner(GPUModelRunner):
+         if callable(model_can_skip) and model_can_skip() is True:
+             return True
+ 
++        if getattr(self, "_skip_glm5_mtp_cpu_length_sync", False):
++            return True
++
+         spec = self.speculative_config
+         if (  # noqa: SIM103
+             spec is not None
+diff --git a/vllm_ascend/worker/v2/spec_decode/target_dependent_ar/aclgraph.py b/vllm_ascend/worker/v2/spec_decode/target_dependent_ar/aclgraph.py
+index ab48e0e..e25102c 100644
+--- a/vllm_ascend/worker/v2/spec_decode/target_dependent_ar/aclgraph.py
++++ b/vllm_ascend/worker/v2/spec_decode/target_dependent_ar/aclgraph.py
+@@ -22,6 +22,7 @@ from vllm.v1.worker.utils import AttentionGroup
+ 
+ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, select_moe_comm_method
+ from vllm_ascend.compilation.acl_graph import (
++    needs_full_graph_param_update,
+     set_draft_graph_params,
+     set_draft_graph_prefill_params,
+     update_full_graph_params,
+@@ -207,6 +208,18 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
+             return self._graph_replay(desc, attn_backend, num_tokens, draft_vllm_config, draft_attn_metadatas)
+ 
+     def _graph_replay(self, desc, attn_backend, num_tokens, draft_vllm_config, draft_attn_metadatas):
++        cache = getattr(self, "_graph_param_update_cache", None)
++        if cache is None:
++            cache = {}
++            self._graph_param_update_cache = cache
++        needs_update = cache.get(attn_backend)
++        if needs_update is None:
++            assert attn_backend is not None, "Speculator attention backend is not initialized"
++            needs_update = needs_full_graph_param_update(attn_backend, draft_vllm_config)
++            cache[attn_backend] = needs_update
++        if not needs_update:
++            return super().run_fullgraph(desc)
++
+         self.update_stream.wait_stream(torch.npu.current_stream())
+         ret = super().run_fullgraph(desc)
+         # Mirror vLLM's DP graph-replay token-count metadata.
+diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
+index 10e12bf..e6b1802 100644
+--- a/vllm_ascend/worker/worker.py
++++ b/vllm_ascend/worker/worker.py
+@@ -1167,6 +1167,7 @@ class NPUWorker(GPUWorker):
+                     self.local_rank,
+                     npu_id=current_platform.device_id_to_physical_device_id(self.local_rank),
+                     migrate_memory=not (engram_config is not None and engram_config.cpu_offload),
++                    is_tp_rank0=(self.rank == 0),
+                 )
+             except Exception as e:
+                 logger.warning("Bind cpus failed in rank%s: %s Skip binding cpu.", self.local_rank, e)
+-- 
+2.55.0.windows.5
+

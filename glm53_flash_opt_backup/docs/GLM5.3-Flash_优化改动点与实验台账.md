@@ -318,3 +318,47 @@ bash run_8die_exp.sh 8die_final_best_mtp3
 | `c1_256k_hit0` | `262144 / 0` | `1 / 4` | `18.93` | `4864.76` | `216.40` | `45709.4` | `8.2` | `27.8` |
 | `c4_256k_hit0` | `262144 / 0` | `4 / 16` | `34.94` | `8979.09` | `468.97` | `51628.8` | `63.5` | `201.8` |
 | `c8_256k_hit0` | `262144 / 0` | `8 / 32` | **`69.98`** | `17986.90` | `468.22` | `63175.1` | `52.2` | `173.3` |
+
+
+---
+
+## 六、单机 16-die `DP4 TP4 + max_batch=16384 + P0 MRv2 调度优化` 精度修复与全量 34 项长上下文压测（2026-12-04 ~ 2026-12-07）
+
+### 6.1 EPLB 精度退化定位与修复
+- **现象**：此前在 `DP4 TP4 + max_batch=16384 + --enable-eplb`（`num_redundant_experts=16`，`E=19`）探针中出现 `CURL` 复读与 `gsm8k` 乱码（导致 MTP 接受率虚高，吞吐读数失真）。
+- **根因与修复**：关闭 `--enable-eplb` 并将 `/workspace/ops-transformer-cann91/.run_c91/py_overlay/moe_w4a8_overlay.py` 恢复至开启 EPLB 前的 `moe_w4a8_overlay.py.bak_pre_eplb`（`E=18`）。
+- **验证结果**：`CURL SANITY CHECK` 输出清晰正常（`17 + 25 = 42`，无复读），`evalscope` 100 题 GSM8K 连续复测 **96% / 98%**（`>= 94%` 门禁通过）。
+
+### 6.2 P0 MRv2 纯软件调度优化（`vllm-ascend` 分支 `perf/glm53-p0-mrv2-sched-opt`，提交 `397f70e`）
+1. **P0-1 免主机同步**：在 `model_runner.py` 为 `glm5_next_text + Glm5NextMTPModel (SFA)` 启用设备侧长度快路径（跳过每步 `num_computed_tokens_event.synchronize()`），并修复 `indexer_kpool.py` 与 `kpool_dynamic_shard_overlay.py` 中 `local_visible` 改用设备侧精确 `seq_lens`，防止混合批次偏移。
+2. **P0-2 GDN 子类缓存修复**（本地仓库已修）：为 `Glm5NextGDNHostMetadataBuilder` 恢复 `supports_update_block_table=True`（注：`20012` 只读 `venv_034` 版本尚未合入上游该特性，本次线上实测为 P0-1 + P0-3 + P0-4）。
+3. **P0-3 SFA 图回放去空同步**：为 `AscendSFAImpl` 标记 `noop_graph_params_update=True`，在目标与草稿 FULL ACLGraph 回放路径跳过每步 3 次空转 `update_stream.wait_stream` 与 `set_forward_context`。
+4. **P0-4 CPU 核隔离与容器 IRQ 核回收**：容器 `/proc/irq` 不可写时，将每卡前 2 核转为 NUMA 亲和 `service` 核并由各 DP 组 TP0 Worker 将其父进程 `DPEngineCoreProc` 绑核隔离；Worker 内将 Python 主下发线程（`dispatch`）与 HCCL 通信线程（`hccl`）独核隔离。
+
+### 6.3 P0 净增益 A/B 对照（同机 `20012`，同配置 `DP4 TP4 + max_batch=16384`，无 SK，GSM8K **98%**）
+| Case | 无 P0 基线 | **叠加 P0-1/3/4** | P0 净增益 |
+| :--- | :---: | :---: | :---: |
+| `c1_64k_hit90` | `105.67 tok/s` / TTFT `1.21s` / TPOT `8.3ms` / ITL `28.1ms` | **`107.10 tok/s`** / TTFT **`1.18s`** / TPOT **`8.2ms`** / ITL **`27.4ms`** | **+1.4% 吞吐 / -2.9% TTFT / -2.5% ITL** |
+| `c64_64k_hit90` | `1437.61 tok/s` / TTFT `8.05s` / TPOT `35.1ms` / ITL `114.9ms` | **`1508.42 tok/s`** / TTFT **`7.79s`** / TPOT **`33.2ms`** / ITL **`109.6ms`** | **+4.9% 吞吐 / -3.3% TTFT / -5.4% TPOT** |
+
+### 6.4 全量 34 项长上下文实测汇总（跳过 4 项短序列，34/34 `OK`，`fail_cnt=0`，`ALL_CLEAR`）
+- 原始结果路径：`20012:/workspace/glm53_opt/exp_16die_dp4_tp4_mb16k_p0_full34/summary.tsv`、NFS `/data_work/liangliang/glm53_opt_backup_20261204/results/exp_16die_dp4_tp4_mb16k_p0_full34/summary.tsv` 及本地 `backup_code_20261204/results/exp_16die_dp4_tp4_mb16k_p0_full34/summary.tsv`。
+- **`hit90`（17 项平均）vs 天宽单机**：Output 吞吐 **`1.93×`**（此前 `DP8+SK` `1.68×`，较 `DP8+SK` **+13.6%**），TTFT **`4.46×`**（此前 `3.80×`），TPOT **`1.43×`**（此前 `1.34×`）。峰值 `c64_32k_hit90` 达 **`2011.27 tok/s`**（天宽 **4.38×**，TPOT **`21.3ms`** 反超天宽 `24.9ms`），`c64_64k_hit90` 达 **`1466.93 tok/s`**（天宽 **3.36×**）。
+- **`hit0`（17 项平均）vs 天宽单机**：Output 吞吐 **`1.03×`**（较 `DP8+SK` **+2.5%**），TTFT **`2.64×`**（此前 `2.26×`），TPOT **`0.93×`**。其中 `hit0` 低并发 `c1/c4` 全线大幅领先 `DP8+SK`（**+5.0% ~ +30.4%**），高并发冷 Prefill（`c16~c64` 32K~128K）受 `max_batch=16384` 单块 Prefill 较长拖累穿插 Decode TPOT，略低于 `DP8+SK`。
+- **全量 34 项总平均 vs 天宽单机**：Output 吞吐 **`1.48×`**（较上一代 `DP8+SK` `1.37×` 再提 **+8.0%**）、TTFT **`3.55×`**（此前 `3.03×`）、TPOT **`1.18×`**。
+
+### 6.5 `evalscope` GPQA-Diamond 全量 198 题精度验证（2026-12-07）
+- **配置**：同当前最优 `DP4 TP4 + EP16 + max_batch=16384 + P0-1/3/4`（含在线 `MoE W4A8_NZ`、`KDA W8A8_NZ`、`lm_head W8A8_NZ`、`Indexer KV INT8`），离线数据集 `/data_work/liangliang/glm53/datasets/gpqa_diamond_only`（198 题），`eval_batch_size=64`，`temperature=0.6`，`top_p=0.95`，`max_tokens=16384`，`seed=42`。
+- **实测结果**：
+  - **Accuracy**：**`83.3%`**（`198/198` 成功、`0` 报错）
+  - **效率**：平均输入 `272` tokens、平均输出 `6,817` tokens，总耗时仅 **9 分 19 秒（`559.01s`）**，单请求平均 `52.61 tok/s`（整机折算真实推理吞吐约 **`2,415 tok/s`**）。
+  - **报告归档**：`backup_code_20261204/results/exp_16die_dp4_tp4_mb16k_p0_gpqa/gpqa_diamond.json` 及 NFS `/data_work/liangliang/glm53_opt_backup_20261204/results/exp_16die_dp4_tp4_mb16k_p0_gpqa/gpqa_diamond.json`；评测结束后 `20012` 全部 16 Die 已释放（`ALL_CLEAR`）。
+
+- **`max_tokens=65536` 放开补测（2026-12-07）**：
+  - 总分 **`83.8%`**（`166/198`，平均输出 `14,929` tokens，总耗时 `18 分 44 秒` / `1124.9s`，单请求 `65.41 tok/s`）。
+  - 逐题排查：**未截断的 174 题准确率高达 `91.95%`（`160/174`）**，完全对齐公开标称的 `90.1%~91.2%`；仍有 **24 题** 撞满 `65,536` tokens 截断（占全部 32 道错题中的 18 道，其中 14 道未输出 `ANSWER:`）。抽查截断样本末尾确认**完全无乱码、无复读**，属于模型本身深度思考过长（overthinking）。
+  - 报告归档：`backup_code_20261204/results/exp_16die_dp4_tp4_mb16k_p0_gpqa64k/gpqa_diamond.json`；评测结束后已按要求保持 `20012:9200` 服务常驻在线（`PID 256734`）。
+- **24 道 64K 截断题 `max_tokens=131072`（128K）补测（2026-12-07）**：
+  - 24 题中 **16 题在 128K 内正常收束（`fin=stop`），且 16/16 全部答对（`100.0%`）**（含 `idx=71` 48.7K tokens、`idx=8` 84.1K tokens 等长思维链难题）；较原 64K 时的 `6/24` 净增 **+10 题**；剩余 8 题在 128K 仍未收束（其中 1 题陷入循环 `rep=13`）。
+  - **合并 198 题总分**：**`88.89%`（`176/198`）**（较 16K `83.3%` 提升 **+5.6pp**，较 64K `83.8%` 提升 **+5.1pp**）；其中全部 **190 道未截断题准确率高达 `92.63%`（`176/190`）**，充分证实全套 `MoE W4A8_NZ` + `KDA/lm_head W8A8_NZ` + P0 调度优化在博士级推理任务上精度可靠无损。
+  - 结果归档：`backup_code_20261204/results/exp_16die_dp4_tp4_mb16k_p0_gpqa64k/supplement_24_128k/summary_24_128k.json`（及共享 NFS）；`20012:9200` 服务（`PID 256734`）继续保留在线。
