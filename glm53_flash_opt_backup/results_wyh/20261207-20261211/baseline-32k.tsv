@@ -1,0 +1,3 @@
+case	input_tokens	output_tokens	concurrency	requests	dp	output_tps	total_tps	duration_s	ttft_ms	tpot_ms	itl_ms	failures
+hit0	32768	1024	16	64	1	254.8254	8412.2231	257.1800553	14834.5	47.6	145.2	0
+hit90	32768	1024	16	64	1	797.3549	26322.1547	82.1917517	1587.2	18.0	58.0	0
