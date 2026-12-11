@@ -1,0 +1,3 @@
+name	input_len	hit	concurrency	data_num	status	output_tps	e2e_tps	duration_s	ttft_ms	tpot_ms	itl_ms	avg_out_len	fail_cnt
+c1_64k_hit90	65536	0.9	1	4	OK	104.8279	6815.0177	39.0735593	1161.1	8.4	27.8	1024.0	0
+c64_64k_hit90	65536	0.9	64	128	OK	1432.2412	93112.6267	91.5153111	8087.9	35.4	113.7	1024.0	0
