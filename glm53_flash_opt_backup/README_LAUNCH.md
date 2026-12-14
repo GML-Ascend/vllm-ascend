@@ -90,3 +90,34 @@ GLM5_MOE_W4A8=0 GLM5_KDA_LINEAR_OPT=none GLM5_LMHEAD_W8A8=draft_only \
 | **显存退化** | **`Draft lm_head INT8` 懒加载初版** | **已重构修复** | 8-die `c64` 暴跌 `1864 -> 1367`，KV 少 `3.03 GiB` | `profile_run` 阶段懒量化未释放原 BF16 且 `.float()` 产生 `1.2 GiB` 峰值；重构为加载期分块量化+回收后已转正 |
 | **零收益** | **Indexer 外层分块 `128->2048` & `TopK sorted=False`** | **无需修改** | 0 增益 | 源码已内置 `TRITON_PREFILL_POOL_TILE=2048`，且线上走 CANN `pool_key_indexer` 不走 Triton |
 | **硬件/框架受限** | **A3 硬件 TBO / `NOTALLOC_KEEP` / 原生 `DP>1` 动态 MTP** | **已止损** | 未落地整网 | A3（`arch22`）缺少 `arch35`（950）`NOTALLOC_KEEP` 与低开销双流 TBO；`num_speculative_tokens_per_batch_size` 在 `DP>1` 下静默禁用 |
+
+---
+
+## 5. 当前 MRv2 分支代码改动清单（`perf/glm53-p0-mrv2-sched-opt` vs `main`）
+
+分支 `perf/glm53-p0-mrv2-sched-opt` 基于上游 `main`（`df0aadd`）共包含 **2 笔核心提交、17 个文件（`+1,089 / -29` 行）**：
+
+### 5.1 提交 `397f70e`：P0 MRv2 纯软件调度优化（12 文件 `+528/-21`，默认开启生效）
+
+| 文件 | 变更行数 | 核心改动与关键符号 | 默认状态 / 开关 |
+| :--- | :---: | :--- | :--- |
+| `vllm_ascend/worker/v2/model_runner.py` | `+75` | 新增 `_init_glm5_mtp_cpu_length_sync()`，放行 `glm5_next_text + glm5_next_mtp (SFA)` 跳过每步 `num_computed_tokens_event.synchronize()`（P0-1） | 默认开启<br>*(可设 `VLLM_ASCEND_SKIP_GLM5_MTP_CPU_SYNC=0` 关闭)* |
+| `vllm_ascend/attention/indexer_kpool.py` | `+15` | `_build_indexer_row_shard()` 改用设备侧精确 `seq_lens` 计算 `local_visible_dev`、`seq_lens` 与 `pool_tail`，避免混合批次偏移（P0-1 配套修复） | 默认生效 |
+| `vllm_ascend/attention/gdn_attn_builder.py`<br>`vllm_ascend/models/glm5next/kda.py` | `+6` / `+6` | 引入 `_supports_update_block_table_cls()`，在 `pcp_size == 1` 下恢复 `Glm5NextGDNHostMetadataBuilder` 的 `supports_update_block_table = True`（P0-2） | 默认生效<br>*(需新版上层框架支撑)* |
+| `vllm_ascend/attention/sfa_v1.py`<br>`vllm_ascend/attention/dsa_v41.py` | `+2` / `+2` | 在 `AscendSFAImpl` / `AscendDSAV41Impl` 标记 `noop_graph_params_update = True`（P0-3） | 默认生效 |
+| `vllm_ascend/compilation/acl_graph.py` | `+12` | 新增 `needs_full_graph_param_update()` 判定辅助函数（P0-3） | 默认生效 |
+| `vllm_ascend/worker/v2/aclgraph_utils.py`<br>`vllm_ascend/worker/v2/spec_decode/target_dependent_ar/aclgraph.py` | `+11` / `+13` | `ModelAclGraphManager` 与 `AutoRegressiveAclGraphManager` 在 `noop_graph_params_update=True` 时跳过目标+草稿 FULL 图每步 3 次空转 `update_stream.wait_stream` 与 `set_forward_context`（P0-3） | 默认生效 |
+| `vllm_ascend/cpu_binding.py`<br>`vllm_ascend/worker/worker.py` | `+115` / `+1` | 新增 `_can_bind_npu_irq()`、`_min_cpus_per_npu()`、`_bind_parent_engine_core()` 及 `bind_cpus(..., is_tp_rank0=...)`；容器 `/proc/irq` 不可写且每卡 `>=6` 核时回收前 2 核给 `DPEngineCoreProc`，Worker 内主下发与 HCCL 线程独核隔离（P0-4） | 默认开启<br>*(可设 `VLLM_ASCEND_ISOLATE_MAIN_THREAD=0` 关闭)* |
+| `tests/ut/models/test_glm53_p0_sched_opts.py` | `+291` | 新增 P0-1/2/3/4 单元测试（已通过 `ALL_GLM53_P0_TESTS_PASSED`） | 单元测试 |
+
+### 5.2 提交 `4bf614d`：KDA `W8A8_NZ` 与 Decode 特性开关（8 文件 `+561/-8`，均默认关闭、按需开启）
+
+| 文件 | 变更行数 | 核心改动与关键符号 | 默认状态 / 开关 |
+| :--- | :---: | :--- | :--- |
+| `vllm_ascend/envs.py` | `+21` | 注册 8 个 Decode 优化与量化控制环境变量（`VLLM_ASCEND_KDA_LINEAR_W8A8_MODE`、`VLLM_ASCEND_FORCE_BF16_NZ`、`VLLM_ASCEND_RECOVERSSM_A3_OPT`、`VLLM_ASCEND_KPOOL_DYNAMIC_SHARD` 等） | 全部默认关闭/保守值 |
+| `vllm_ascend/models/glm5next/kda_w8a8.py`<br>`vllm_ascend/worker/v2/model_runner.py` | `+252` / `+10` | 新增 `_KdaW8A8QuantMethod`、`convert_kda_linears()`、`convert_missing_bf16_weights_to_nz()` 与 `apply_kda_post_load_optimizations()`，支持加载后 34 层 KDA Linear 原位 `W8A8_NZ` 与剩余 BF16 转 `FRACTAL_NZ` | `VLLM_ASCEND_KDA_LINEAR_W8A8_MODE` / `VLLM_ASCEND_FORCE_BF16_NZ` |
+| `vllm_ascend/attention/indexer_kpool.py` | `+20` | `AscendIndexerKPoolMetadataBuilder` 增加基于 `query_len * seq_len` 工作量的动态 TP 行分片 | `VLLM_ASCEND_KPOOL_DYNAMIC_SHARD=1` |
+| `vllm_ascend/ops/triton/kda/recoverssm.py` | `+11` | `KDARecoverSSMCommitContext` 在 A3 上支持放大主 commit 分块至 `BV=128` | `VLLM_ASCEND_RECOVERSSM_A3_OPT=1` |
+| `vllm_ascend/models/glm5next/kda.py` | `+21` | `Glm5NextLinearAttention` 增加纯投机验证步跳过输出拷贝实验开关 *(实测负收益，已止损禁用)* | `VLLM_ASCEND_KDA_ZERO_COPY_OUT=0` |
+| `vllm_ascend/models/glm5next/mtp.py` | `+69` | `Glm5NextMultiTokenPredictor` 增加 `_ensure_draft_lmhead_int8_cache()` 懒加载实验开关 *(懒加载初版已止损，正式版在 overlay 重构为加载期分块量化)* | `VLLM_ASCEND_DRAFT_LMHEAD_INT8=0` |
+| `tests/ut/models/test_kda_decode_optimizations.py` | `+165` | 新增上述 KDA W8A8 与 Decode 特性单元测试 | 单元测试 |
