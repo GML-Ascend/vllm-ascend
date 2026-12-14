@@ -18,7 +18,7 @@
 | 目标场景 | 推荐配置 | 实测特征与适用边界 |
 | :--- | :--- | :--- |
 | **高缓存命中长文综合吞吐** *(默认推荐)* | **`DP4 TP4 + EP16`**<br>`max_num_batched_tokens=16384`, `max_num_seqs=32`, `MTP_N=3` | 全量 17 项 `hit90` **0/17 落后**天宽，平均吞吐 **`1.93×`**、TTFT **`4.46×`**、TPOT **`1.43×`**（`c64_32k_hit90` 峰值 **`2011.27 tok/s`**） |
-| **低缓存命中（`hit0`）中高并发** | **`DP8 TP2 + SK`** 或回调 `max_num_batched_tokens=8192/4096` | `DP4+MB16K` 在 `hit0` 有 **12/17 项吞吐落后**天宽、TPOT 均值 `0.93×`（如 `c32_64k_hit0` Output TPS `-23.6%` / TPOT `+41.4%` vs `DP8+SK`）；回调批块或增 DP 可消除长 Prefill 阻塞穿插 Decode |
+| **低缓存命中（`hit0`）中高并发** | **`DP4 TP4 + EP16`** 回调 **`max_num_batched_tokens=4096~8192`**<br>*(严苛 TTFT 场景可选 **`DP2 TP8 + EP16`** 或 PD 分离)* | `DP4+MB16K` 在 `hit0` 有 **12/17 项吞吐落后**天宽、TPOT 均值 `0.93×`（如 `c32_64k_hit0` Output TPS `-23.6%` / TPOT `+41.4%` vs `DP8+SK`），主因是 `16384` 单块冷 Prefill 约 `1.95s` 引发跨 DP 锁步毒化，并非 `DP8` 更优（`DP8 TP2` 单请求仅 2 Die 反而不利冷 Prefill）；应通过缩小 Chunked Prefill 粒度消除长 Prefill 对穿插 Decode 的阻塞 |
 | **单请求 / 中低并发极致低时延** | `c1~c32` 设 **`MTP_NUM_TOKENS=4`**（可选叠加 `ENABLE_SK=1`）；严苛 `hit0` TTFT 可切 `DP1 TP16` / `DP2 TP8` | 8-die 实测 `MTP_N=4` 在 `c1~c32` 领跑（`c1` 可达 `101.51 tok/s` / `TPOT 9.6ms`），`c64` 仍建议 `MTP_N=3` |
 
 ---
