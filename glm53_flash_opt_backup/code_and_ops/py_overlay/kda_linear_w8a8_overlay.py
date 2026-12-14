@@ -78,8 +78,8 @@ def _quantize_linear_mod(mod: torch.nn.Module, split_qkv_rows: int = 0) -> int:
 
 def convert_kda_linears(root_modules, tag: str = "") -> int:
     mode = os.environ.get("GLM5_KDA_LINEAR_OPT", "0").strip()
-    if mode in ("", "0", "false", "False"):
-        return
+    if mode in ("", "0", "false", "False", "none", "None", "off", "OFF"):
+        return 0
     try:
         if not torch_npu.npu.config.allow_internal_format:
             torch_npu.npu.config.allow_internal_format = True

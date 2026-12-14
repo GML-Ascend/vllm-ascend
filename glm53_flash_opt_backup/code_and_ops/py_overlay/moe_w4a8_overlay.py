@@ -36,7 +36,7 @@ def _convert_expert_tensor(w_i8: torch.Tensor, scale: torch.Tensor):
 
 
 def patch_w8a8_dynamic(mod) -> None:
-    if os.environ.get("GLM5_MOE_W4A8", "0") == "0":
+    if os.environ.get("GLM5_MOE_W4A8", "0").strip() in ("", "0", "false", "False", "none", "None", "off", "OFF"):
         return
     cls = getattr(mod, "AscendW8A8DynamicFusedMoEMethod", None)
     if cls is None or getattr(cls, "_w4a8_patched", False):

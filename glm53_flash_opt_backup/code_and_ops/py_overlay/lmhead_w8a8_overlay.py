@@ -136,9 +136,13 @@ def _convert_eh_proj_nz(runner) -> None:
                     print(f"[lmhead_w8a8_overlay] converted {name} to transposed FRACTAL_NZ", file=sys.stderr, flush=True)
 
 
+_DISABLED_VALUES = ("", "0", "false", "False", "none", "None", "off", "OFF")
+
+
 def convert_lmheads(runner, tag: str = "") -> int:
     mode = os.environ.get("GLM5_LMHEAD_W8A8", "0").strip()
-    if mode in ("", "0", "false", "False"):
+    eh_mode = os.environ.get("GLM5_EH_PROJ_NZ", "0").strip()
+    if mode in _DISABLED_VALUES and eh_mode in _DISABLED_VALUES:
         return 0
     try:
         if not torch_npu.npu.config.allow_internal_format:
@@ -147,6 +151,8 @@ def convert_lmheads(runner, tag: str = "") -> int:
         pass
 
     _convert_eh_proj_nz(runner)
+    if mode in _DISABLED_VALUES:
+        return 0
     heads = _find_target_lmheads(runner, mode)
     cache_by_ptr: dict[int, tuple] = {}
     total_freed = 0

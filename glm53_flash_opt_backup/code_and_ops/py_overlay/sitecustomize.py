@@ -1,13 +1,19 @@
 import os
 import sys
 
+_DISABLED_ENV_VALUES = ("", "0", "false", "False", "none", "None", "off", "OFF")
+
+
+def _is_enabled(var_name: str, default: str = "0") -> bool:
+    return os.environ.get(var_name, default).strip() not in _DISABLED_ENV_VALUES
+
 _megamoe_shim = os.environ.get("MEGAMOE_SHIM_DIR", "")
 if _megamoe_shim and os.path.isdir(_megamoe_shim):
     if _megamoe_shim in sys.path:
         sys.path.remove(_megamoe_shim)
     sys.path.insert(0, _megamoe_shim)
 
-if os.environ.get("MC2_MTPGRAPH_OVERLAY") == "1":
+if _is_enabled("MC2_MTPGRAPH_OVERLAY"):
     import importlib.abc
     import importlib.util
 
@@ -36,7 +42,7 @@ if os.environ.get("MC2_MTPGRAPH_OVERLAY") == "1":
 
     sys.meta_path.insert(0, _Mc2OverlayFinder())
 
-if os.environ.get("KPOOL_DYNAMIC_SHARD") == "1":
+if _is_enabled("KPOOL_DYNAMIC_SHARD"):
     import importlib.abc
     import importlib.util
 
@@ -65,7 +71,7 @@ if os.environ.get("KPOOL_DYNAMIC_SHARD") == "1":
 
     sys.meta_path.insert(0, _KpoolOverlayFinder())
 
-if os.environ.get("GLM5_RECOVERSSM_A3_OPT", "0") != "0":
+if _is_enabled("GLM5_RECOVERSSM_A3_OPT"):
     import importlib.abc
     import importlib.util
 
@@ -94,7 +100,7 @@ if os.environ.get("GLM5_RECOVERSSM_A3_OPT", "0") != "0":
 
     sys.meta_path.insert(0, _RecoverssmA3OverlayFinder())
 
-if os.environ.get("GLM5_KDA_ZERO_COPY_OUT", "0") != "0":
+if _is_enabled("GLM5_KDA_ZERO_COPY_OUT"):
     import importlib.abc
     import importlib.util
 
@@ -122,7 +128,7 @@ if os.environ.get("GLM5_KDA_ZERO_COPY_OUT", "0") != "0":
 
     sys.meta_path.insert(0, _KdaZeroCopyOverlayFinder())
 
-if os.environ.get("GLM5_DRAFT_LMHEAD_INT8", "0") != "0":
+if _is_enabled("GLM5_DRAFT_LMHEAD_INT8"):
     import importlib.abc
     import importlib.util
 
@@ -151,7 +157,7 @@ if os.environ.get("GLM5_DRAFT_LMHEAD_INT8", "0") != "0":
 
     sys.meta_path.insert(0, _DraftLmHeadInt8OverlayFinder())
 
-if os.environ.get("GLM5_MOE_W4A8", "0") not in ("", "0", "false", "False"):
+if _is_enabled("GLM5_MOE_W4A8"):
     import importlib.abc
     import importlib.util
 
@@ -180,11 +186,12 @@ if os.environ.get("GLM5_MOE_W4A8", "0") not in ("", "0", "false", "False"):
 
     sys.meta_path.insert(0, _MoeW4A8OverlayFinder())
 
-_need_bf16_nz = os.environ.get("GLM5_FORCE_BF16_NZ", "0") not in ("", "0", "false", "False")
-_need_kda_w8 = os.environ.get("GLM5_KDA_LINEAR_OPT", "0") not in ("", "0", "false", "False")
-_need_lmh_w8 = os.environ.get("GLM5_LMHEAD_W8A8", "0") not in ("", "0", "false", "False")
+_need_bf16_nz = _is_enabled("GLM5_FORCE_BF16_NZ")
+_need_kda_w8 = _is_enabled("GLM5_KDA_LINEAR_OPT")
+_need_lmh_w8 = _is_enabled("GLM5_LMHEAD_W8A8")
+_need_eh_nz = _is_enabled("GLM5_EH_PROJ_NZ")
 
-if _need_bf16_nz or _need_kda_w8 or _need_lmh_w8:
+if _need_bf16_nz or _need_kda_w8 or _need_lmh_w8 or _need_eh_nz:
     import importlib.abc
     import importlib.util
 
@@ -210,7 +217,7 @@ if _need_bf16_nz or _need_kda_w8 or _need_lmh_w8:
                         if _need_kda_w8:
                             import kda_linear_w8a8_overlay
                             kda_linear_w8a8_overlay.patch_model_runner(module)
-                        if _need_lmh_w8:
+                        if _need_lmh_w8 or _need_eh_nz:
                             import lmhead_w8a8_overlay
                             lmhead_w8a8_overlay.patch_model_runner(module)
 
@@ -220,7 +227,7 @@ if _need_bf16_nz or _need_kda_w8 or _need_lmh_w8:
 
     sys.meta_path.insert(0, _ModelRunnerOverlayFinder())
 
-if os.environ.get("GLM5_FAST_MOE_ADD", "0") not in ("", "0", "false", "False"):
+if _is_enabled("GLM5_FAST_MOE_ADD"):
     import importlib.abc
     import importlib.util
 

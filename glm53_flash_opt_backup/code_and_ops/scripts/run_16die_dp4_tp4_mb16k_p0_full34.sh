@@ -1,148 +1,150 @@
 #!/usr/bin/env bash
-set -u
+# 全量 34 项长上下文（32K~256K）压测脚本（自动隔离进程组，禁止全局 pkill）
+# 支持：
+#   1. 复用已在线服务：USE_EXISTING_SERVER=1 PORT=9200 SERVED_NAME=glm53-mk34 TK_DIR=... bash ...
+#   2. 自动拉起并清理仅本脚本进程组：MODEL_PATH=... TK_DIR=... bash ...
+#   3. 压测结束后保持自拉起服务继续在线：KEEP_SERVER_ALIVE=1
+#   4. 跳过或自定义 GSM8K 门禁：RUN_GSM8K_GATE=0 或 GSM8K_DATASET_PATH=/path/to/gsm8k
+set -euo pipefail
 
-EXP_DIR=/workspace/glm53_opt/exp_16die_dp4_tp4_mb16k_p0_full34
-NFS_MIRROR=/data_work/liangliang/glm53_opt_backup_20261204/results/exp_16die_dp4_tp4_mb16k_p0_full34
-TK_DIR=/workspace/ops-transformer-cann91/.run_c91/tk_client
-mkdir -p "$EXP_DIR" "$NFS_MIRROR"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SERVE_SCRIPT="${SERVE_SCRIPT:-$SCRIPT_DIR/serve_16die_dp4_tp4_p0.sh}"
+
+EXP_DIR="${EXP_DIR:-./exp_16die_dp4_tp4_mb16k_p0_full34}"
+NFS_MIRROR="${NFS_MIRROR:-}"
+TK_DIR="${TK_DIR:-}"
+PORT="${PORT:-9200}"
+SERVED_NAME="${SERVED_NAME:-glm53-mk34}"
+DP_SIZE="${DP_SIZE:-4}"
+
+USE_EXISTING_SERVER="${USE_EXISTING_SERVER:-0}"
+KEEP_SERVER_ALIVE="${KEEP_SERVER_ALIVE:-0}"
+RUN_GSM8K_GATE="${RUN_GSM8K_GATE:-1}"
+EVALSCOPE_BIN="${EVALSCOPE_BIN:-evalscope}"
+GSM8K_DATASET_PATH="${GSM8K_DATASET_PATH:-}"
+EVAL_VENV_BIN="${EVAL_VENV_BIN:-}"
+AISBENCH_PYTHONPATH="${AISBENCH_PYTHONPATH:-}"
+
+if [ -z "$TK_DIR" ] || [ ! -f "$TK_DIR/aisbench_test.py" ]; then
+  echo "ERROR: TK_DIR containing aisbench_test.py is required. Example: TK_DIR=/path/to/tk_client" >&2
+  exit 2
+fi
+if [ "$USE_EXISTING_SERVER" != "1" ] && [ ! -f "$SERVE_SCRIPT" ]; then
+  echo "ERROR: SERVE_SCRIPT not found: $SERVE_SCRIPT" >&2
+  exit 2
+fi
+
+mkdir -p "$EXP_DIR"
+if [ -n "$NFS_MIRROR" ]; then
+  mkdir -p "$NFS_MIRROR"
+fi
 
 SERVE_LOG="$EXP_DIR/serve.out"
 SUMMARY_TSV="$EXP_DIR/summary.tsv"
-rm -f "$SERVE_LOG"
 printf "name\tinput_len\thit\tconcurrency\tdata_num\tstatus\toutput_tps\te2e_tps\tduration_s\tttft_ms\ttpot_ms\titl_ms\tavg_out_len\tfail_cnt\n" > "$SUMMARY_TSV"
-cp "$SUMMARY_TSV" "$NFS_MIRROR/summary.tsv"
+if [ -n "$NFS_MIRROR" ]; then
+  cp "$SUMMARY_TSV" "$NFS_MIRROR/summary.tsv"
+fi
 
-set +u
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-source /usr/local/Ascend/nnal/atb/set_env.sh >/dev/null 2>&1 || true
-source /data_work/liangliang/glm53/venv_034/bin/activate
-set -u
-
-export http_proxy= https_proxy= HTTP_PROXY= HTTPS_PROXY=
-export no_proxy="*" NO_PROXY="*"
-
-MK=/data_work/liangliang/glm53/mk34
-PROLOG_V=$MK/install_prolog/vendors/mkfix_transformer
-KPOOL_V=$MK/install_kpool/vendors/kpool_transformer
-RKDA_V=/workspace/ops-transformer-cann91/.run_c91/install_rkda_b2v5/vendors/rkda_opt_transformer_transformer
-FLA_V=$(python -c 'import importlib.util as u; from pathlib import Path; print(Path(u.find_spec("fla_npu").origin).parent / "opp/vendors/fla_npu_transformer")')
-
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-export MEGAMOE_SHIM_DIR=/workspace/ops-transformer-cann91/.run_c91/pyshim_megamoe
-export TORCH_EXTENSIONS_DIR=/root/torch_extensions_megamoe
-export MEGAMOE_USE_BUILTIN_23=1
-mkdir -p "$TORCH_EXTENSIONS_DIR"
-
-export ASCEND_CUSTOM_OPP_PATH="$RKDA_V:$PROLOG_V:$KPOOL_V:$FLA_V"
-export LD_LIBRARY_PATH="$RKDA_V/op_api/lib:$PROLOG_V/op_api/lib:$KPOOL_V/op_api/lib:$FLA_V/op_api/lib:${LD_LIBRARY_PATH:-}"
-export PYTHONPATH="/workspace/ops-transformer-cann91/.run_c91/py_overlay:/workspace/glm53_opt/vllm_ascend_p0:${PYTHONPATH:-}"
-
-export GLM5_KDA_LINEAR_OPT=w8a8_nz
-export GLM5_MOE_W4A8=1
-export GLM5_LMHEAD_W8A8=target_draft
-export GLM5_EH_PROJ_NZ=1
-export GLM5_FAST_MOE_ADD=1
-export VLLM_ASCEND_SKIP_GLM5_MTP_CPU_SYNC=1
-export VLLM_ASCEND_ISOLATE_MAIN_THREAD=1
-
-export KPOOL_DYNAMIC_SHARD=1
-export VLLM_USE_V2_MODEL_RUNNER=1
-export VLLM_ENGINE_READY_TIMEOUT_S=3600
-export HCCL_OP_EXPANSION_MODE=AIV
-export HCCL_BUFFSIZE=1024
-export HCCL_TRANSFER_TIMEOUT=600
-export HCCL_EXEC_TIMEOUT=3600
-export HCCL_CONNECT_TIMEOUT=3600
-export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export OMP_PROC_BIND=false
-export OMP_NUM_THREADS=1
-
-ADDCFG='{"enable_flashcomm1":true,"enable_cpu_binding":true,"multistream_overlap_shared_expert":false,"enable_shared_expert_dp":true,"scheduler_config":{"enable_balance_scheduling":true},"enable_fused_mc2":2,"mc2_comm_alg":"fullmesh_v2","weight_nz_mode":2}'
-
+SERVER_PID=""
 SERVER_PGID=""
 cleanup() {
   echo "=== CLEANUP ($(date '+%F %T')) ==="
-  cp "$SUMMARY_TSV" "$NFS_MIRROR/summary.tsv" 2>/dev/null || true
-  cp "$EXP_DIR/driver.log" "$NFS_MIRROR/driver.log" 2>/dev/null || true
+  if [ -n "$NFS_MIRROR" ]; then
+    cp "$SUMMARY_TSV" "$NFS_MIRROR/summary.tsv" 2>/dev/null || true
+    cp "$EXP_DIR/driver.log" "$NFS_MIRROR/driver.log" 2>/dev/null || true
+  fi
+  if [ "$USE_EXISTING_SERVER" = "1" ]; then
+    echo "USE_EXISTING_SERVER=1 -> leaving pre-existing server untouched."
+    return
+  fi
+  if [ "$KEEP_SERVER_ALIVE" = "1" ]; then
+    echo "KEEP_SERVER_ALIVE=1 -> keeping self-launched server PID=$SERVER_PID PGID=$SERVER_PGID alive."
+    return
+  fi
   if [ -n "$SERVER_PGID" ]; then
+    echo "Stopping self-launched server process group PGID=$SERVER_PGID..."
     kill -TERM -"$SERVER_PGID" 2>/dev/null || true
-    sleep 5
+    for _ in $(seq 1 15); do
+      if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        break
+      fi
+      sleep 1
+    done
     kill -KILL -"$SERVER_PGID" 2>/dev/null || true
   fi
-  pkill -9 -f "vllm serve /data_work/models/GLM-5.3-Flash-w8a8" 2>/dev/null || true
-  pkill -9 -f "VLLM::APIServer" 2>/dev/null || true
-  pkill -9 -f "[V]llmWorker" 2>/dev/null || true
-  pkill -9 -f "[E]ngineCore" 2>/dev/null || true
-  sleep 5
 }
 trap cleanup EXIT
 
-echo "=== VERIFY VLLM_ASCEND PATH ==="
-python -c "import vllm_ascend; print('ACTIVE_VLLM_ASCEND=', vllm_ascend.__file__)"
-
-echo "=== START 16-DIE DP4 TP4 MAX_BATCH=16384 P0-OPT FULL-34 SERVER ($(date '+%F %T')) ==="
-setsid vllm serve /data_work/models/GLM-5.3-Flash-w8a8 \
-  --host 0.0.0.0 --port 9200 --served-model-name glm53-mk34 \
-  --dtype bfloat16 --quantization ascend \
-  --tensor-parallel-size 4 --data-parallel-size 4 --enable-expert-parallel \
-  --enable-prefix-caching --mamba-cache-mode align \
-  --speculative-config '{"method":"glm5_next_mtp","num_speculative_tokens":3}' \
-  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_num_of_warmups":1}' \
-  --max-model-len 270000 --max-num-seqs 32 --max-num-batched-tokens 16384 \
-  --gpu-memory-utilization 0.92 \
-  --kv-cache-dtype int8 \
-  --generation-config vllm --seed 20261029 \
-  --safetensors-load-strategy prefetch --trust-remote-code \
-  --limit-mm-per-prompt '{"image":0,"video":0}' --api-server-count 1 \
-  --async-scheduling --all2all-backend allgather_reducescatter \
-  --attention-config '{"indexer_kv_dtype":"int8"}' \
-  --additional-config "$ADDCFG" > "$SERVE_LOG" 2>&1 < /dev/null &
-SERVER_PID=$!
-SERVER_PGID=$(ps -o pgid= -p "$SERVER_PID" | tr -d ' ')
-echo "Started vllm serve PID=$SERVER_PID PGID=$SERVER_PGID"
-
-READY=0
-for i in $(seq 1 720); do
-  if ! kill -0 "$SERVER_PID" 2>/dev/null || grep -q "EngineCore failed to start" "$SERVE_LOG" 2>/dev/null; then
-    echo "SERVER_EXITED_EARLY"
-    tail -n 80 "$SERVE_LOG"
+if [ "$USE_EXISTING_SERVER" = "1" ]; then
+  echo "=== VERIFYING EXISTING SERVER ON 127.0.0.1:${PORT} ==="
+  if ! curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+    echo "ERROR: USE_EXISTING_SERVER=1 but http://127.0.0.1:${PORT}/health is not reachable." >&2
     exit 1
   fi
-  if curl -sf http://127.0.0.1:9200/health >/dev/null 2>&1; then
-    READY=1
-    break
+else
+  if curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+    echo "ERROR: Port $PORT is already serving a healthy vLLM instance. Stop it or set USE_EXISTING_SERVER=1." >&2
+    exit 1
   fi
-  sleep 5
-done
-if [ "$READY" != "1" ]; then
-  echo "SERVER_HEALTH_TIMEOUT"
-  tail -n 80 "$SERVE_LOG"
-  exit 1
+  rm -f "$SERVE_LOG"
+  echo "=== START SERVER VIA $SERVE_SCRIPT ($(date '+%F %T')) ==="
+  PORT="$PORT" SERVED_NAME="$SERVED_NAME" DP_SIZE="$DP_SIZE" \
+    setsid bash "$SERVE_SCRIPT" > "$SERVE_LOG" 2>&1 < /dev/null &
+  SERVER_PID=$!
+  SERVER_PGID=$(ps -o pgid= -p "$SERVER_PID" | tr -d ' ')
+  echo "Started vllm serve PID=$SERVER_PID PGID=$SERVER_PGID"
+
+  READY=0
+  for _ in $(seq 1 720); do
+    if ! kill -0 "$SERVER_PID" 2>/dev/null || grep -q "EngineCore failed to start" "$SERVE_LOG" 2>/dev/null; then
+      echo "SERVER_EXITED_EARLY"
+      tail -n 80 "$SERVE_LOG" || true
+      exit 1
+    fi
+    if curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+    sleep 5
+  done
+  if [ "$READY" != "1" ]; then
+    echo "SERVER_HEALTH_TIMEOUT"
+    tail -n 80 "$SERVE_LOG" || true
+    exit 1
+  fi
+  echo "=== SERVER_READY ($(date '+%F %T')) ==="
+  grep -E "Enabled device-length|ACL graph replay is active|main=\[|DPEngineCoreProc|Available KV cache memory|NPU KV cache size|overlay\]" "$SERVE_LOG" | head -n 30 || true
 fi
-echo "=== SERVER_READY ($(date '+%F %T')) ==="
-grep -E "\[P0-1\]|\[P0-4\]|Available KV cache memory|NPU KV cache size" "$SERVE_LOG" | head -n 25 || true
 
 echo "=== CURL SANITY CHECK ==="
-curl -sf http://127.0.0.1:9200/v1/chat/completions \
+curl -sf "http://127.0.0.1:${PORT}/v1/chat/completions" \
   -H "Content-Type: application/json" \
-  -d '{"model":"glm53-mk34","messages":[{"role":"user","content":"What is 17 + 25? Answer with just the number."}],"max_tokens":32,"temperature":0.0}' | head -c 500
+  -d "{\"model\":\"${SERVED_NAME}\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 17 + 25? Answer with just the number.\"}],\"max_tokens\":32,\"temperature\":0.0}" | head -c 500
 echo ""
 
-echo "=== EVALSCOPE 100-Q GSM8K GATE ($(date '+%F %T')) ==="
-rm -rf "$EXP_DIR/evalscope_smoke"
-/data_work/venvs/evalscope/bin/evalscope eval \
-  --model glm53-mk34 \
-  --api-url http://127.0.0.1:9200/v1 \
-  --api-key EMPTY \
-  --eval-type openai_api \
-  --datasets gsm8k \
-  --dataset-args '{"gsm8k": {"local_path": "/workspace/glm53_opt/gsm8k_local", "subset_list": ["default"], "few_shot_num": 0}}' \
-  --limit 100 \
-  --eval-batch-size 64 \
-  --generation-config '{"temperature": 0.0, "max_tokens": 2048}' \
-  --work-dir "$EXP_DIR/evalscope_smoke" > "$EXP_DIR/evalscope_smoke.log" 2>&1 || true
+if [ "$RUN_GSM8K_GATE" = "1" ]; then
+  if [ -z "$GSM8K_DATASET_PATH" ]; then
+    echo "WARN: RUN_GSM8K_GATE=1 but GSM8K_DATASET_PATH is empty; trying default evalscope gsm8k dataset."
+    DATASET_ARGS='{"gsm8k": {"subset_list": ["default"], "few_shot_num": 0}}'
+  else
+    DATASET_ARGS="{\"gsm8k\": {\"local_path\": \"${GSM8K_DATASET_PATH}\", \"subset_list\": [\"default\"], \"few_shot_num\": 0}}"
+  fi
+  echo "=== EVALSCOPE 100-Q GSM8K GATE ($(date '+%F %T')) ==="
+  rm -rf "$EXP_DIR/evalscope_smoke"
+  "$EVALSCOPE_BIN" eval \
+    --model "$SERVED_NAME" \
+    --api-url "http://127.0.0.1:${PORT}/v1" \
+    --api-key EMPTY \
+    --eval-type openai_api \
+    --datasets gsm8k \
+    --dataset-args "$DATASET_ARGS" \
+    --limit 100 \
+    --eval-batch-size 64 \
+    --generation-config '{"temperature": 0.0, "max_tokens": 2048}' \
+    --work-dir "$EXP_DIR/evalscope_smoke" > "$EXP_DIR/evalscope_smoke.log" 2>&1 || true
 
-EVAL_PASS=$(python3 - "$EXP_DIR/evalscope_smoke" "$EXP_DIR/evalscope_smoke.log" <<'PY'
+  EVAL_PASS=$(python3 - "$EXP_DIR/evalscope_smoke" "$EXP_DIR/evalscope_smoke.log" <<'PY'
 import glob, json, re, sys
 from pathlib import Path
 work_dir, log_file = sys.argv[1], sys.argv[2]
@@ -161,24 +163,28 @@ if score is None and Path(log_file).exists():
     if m:
         score = float(m[-1]) / 100.0
 print(f"EVALSCOPE_SCORE={score}", file=sys.stderr)
-if score is not None and score >= 0.94:
-    print("PASS")
-else:
-    print("FAIL")
+print("PASS" if (score is not None and score >= 0.94) else "FAIL")
 PY
 )
-echo "EVALSCOPE_GATE=$EVAL_PASS"
-cp "$EXP_DIR/evalscope_smoke.log" "$NFS_MIRROR/evalscope_smoke.log" 2>/dev/null || true
-if [ "$EVAL_PASS" != "PASS" ]; then
-  echo "=== EVALSCOPE GATE FAILED, ABORTING BENCHMARK ==="
-  tail -n 40 "$EXP_DIR/evalscope_smoke.log" || true
-  exit 1
+  echo "EVALSCOPE_GATE=$EVAL_PASS"
+  if [ -n "$NFS_MIRROR" ]; then
+    cp "$EXP_DIR/evalscope_smoke.log" "$NFS_MIRROR/evalscope_smoke.log" 2>/dev/null || true
+  fi
+  if [ "$EVAL_PASS" != "PASS" ]; then
+    echo "=== EVALSCOPE GATE FAILED, ABORTING BENCHMARK ==="
+    tail -n 40 "$EXP_DIR/evalscope_smoke.log" || true
+    exit 1
+  fi
 fi
 
-echo "=== 34-CASE FULL LONG-CONTEXT BENCHMARK (DP=4, NO SHORT SEQS) ($(date '+%F %T')) ==="
+echo "=== 34-CASE FULL LONG-CONTEXT BENCHMARK (DP=${DP_SIZE}, NO SHORT SEQS) ($(date '+%F %T')) ==="
 cd "$TK_DIR"
-export PATH="/data_work/liangliang/glm53/venv_eval/bin:$PATH"
-export PYTHONPATH="/tmp/codex_tiankuan_matrix_20261128/site-packages"
+if [ -n "$EVAL_VENV_BIN" ] && [ -d "$EVAL_VENV_BIN" ]; then
+  export PATH="$EVAL_VENV_BIN:$PATH"
+fi
+if [ -n "$AISBENCH_PYTHONPATH" ]; then
+  export PYTHONPATH="$AISBENCH_PYTHONPATH${PYTHONPATH:+:$PYTHONPATH}"
+fi
 
 run_one_case() {
   local name="$1" in_len="$2" hit="$3" cc="$4" dnum="$5"
@@ -190,18 +196,18 @@ run_one_case() {
   echo "=== RUN CASE: $name (in=$in_len, hit=$hit, c=$cc, N=$dnum) $(date '+%F %T') ==="
   local rc=0
   if [ "$hit" = "0" ]; then
-    python aisbench_test.py --input_len "$in_len" --output_len 1024 --data_num "$dnum" --concurrency "$cc" \
-      --test_type stream --dataset_type normal --seed 1028 --dp 4 --npu_num 1 --repeat 1 > "$log" 2>&1 || rc=$?
+    python3 aisbench_test.py --input_len "$in_len" --output_len 1024 --data_num "$dnum" --concurrency "$cc" \
+      --test_type stream --dataset_type normal --seed 1028 --dp "$DP_SIZE" --npu_num 1 --repeat 1 > "$log" 2>&1 || rc=$?
   else
-    python aisbench_test.py --input_len "$in_len" --output_len 1024 --data_num "$dnum" --concurrency "$cc" \
+    python3 aisbench_test.py --input_len "$in_len" --output_len 1024 --data_num "$dnum" --concurrency "$cc" \
       --test_type stream --dataset_type prefix_cache --prefix_num 1 --repeat_rate "$hit" \
-      --prefix_test --seed 1028 --dp 4 --npu_num 1 --repeat 1 > "$log" 2>&1 || rc=$?
+      --prefix_test --seed 1028 --dp "$DP_SIZE" --npu_num 1 --repeat 1 > "$log" 2>&1 || rc=$?
   fi
   local post_lines=0
   if [ -f "$TK_DIR/aisbench_result.csv" ]; then
     post_lines=$(wc -l < "$TK_DIR/aisbench_result.csv")
   fi
-  python - "$name" "$in_len" "$hit" "$cc" "$dnum" "$rc" "$pre_lines" "$post_lines" "$TK_DIR/aisbench_result.csv" "$log" "$SUMMARY_TSV" <<'PY'
+  python3 - "$name" "$in_len" "$hit" "$cc" "$dnum" "$rc" "$pre_lines" "$post_lines" "$TK_DIR/aisbench_result.csv" "$log" "$SUMMARY_TSV" <<'PY'
 import csv, re, sys
 from pathlib import Path
 name, in_len, hit, cc, dnum, rc, pre_l, post_l, csv_path, log_path, out_tsv = sys.argv[1:]
@@ -229,7 +235,9 @@ with open(out_tsv, "a", encoding="utf-8") as f:
     f.write(line + "\n")
 print("SUMMARY_ROW:", line)
 PY
-  cp "$SUMMARY_TSV" "$NFS_MIRROR/summary.tsv" 2>/dev/null || true
+  if [ -n "$NFS_MIRROR" ]; then
+    cp "$SUMMARY_TSV" "$NFS_MIRROR/summary.tsv" 2>/dev/null || true
+  fi
 }
 
 run_one_case "c1_32k_hit90"   32768 0.9 1  4
