@@ -1,0 +1,3 @@
+name	input_len	hit	concurrency	data_num	status	output_tps	e2e_tps	duration_s	ttft_ms	tpot_ms	itl_ms	avg_out_len	fail_cnt
+c32_32k_hit0	32768	0	32	128	OK	322.4854	10645.7984	406.4431661	12803.4	85.9	264.7	1024.0	0
+c8_128k_hit0	131072	0	8	32	OK	95.8262	12362.701	341.95245789999996	26738.3	56.6	181.9	1024.0	0
