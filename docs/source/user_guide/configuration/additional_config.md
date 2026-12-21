@@ -41,6 +41,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950 DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
+| `enable_static_expert_placement` | bool | `true` | Use the built-in GLM-5.3-Flash EP8 layout for compatible loaders and devices. See [static placement](#static-expert-placement). |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
 | `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
 | `refresh`                           | bool | `False` | Whether to refresh global Ascend configuration content. This is usually used by rlhf or UT/E2E test case. |
@@ -350,6 +351,20 @@ llm = LLM(
 | `--attention-backend FLASH_ATTN` for FA3 consistency mode | `"rl_config": {"enabled": true, "enable_training_consistency": true}` |
 | top-level `"weight_nz_mode": 0` for RL | `"rl_config": {"enabled": true}` |
 | top-level `"enable_sleep_mode_extra_cleanup": true` | `"rl_config": {"enabled": true, "sleep_mode_extra_cleanup": true}` |
+
+### Static expert placement
+
+On A3, GLM-5.3-Flash with W8A8 dynamic checkpoint weights, TP4, DP2, PP1 and EP8 can use a built-in layout.
+Install the matching GML-Ascend vLLM with `get_local_expert_ids_by_layer` support. No profile file or extra flags are required.
+The default model loader reports `model placement for 42 layers` on activation. It reads the local experts assigned to each
+layer before the quantizer packs them. Dispatch translates the selected expert IDs to those same slots.
+The gate, shared experts, and MTP retain their original behavior.
+
+The preset targets layers 3–44 with 288 experts and top-8 routing. Its benefit depends on routing skew.
+Older loaders, non-linear placement, other topologies, pre-sharded checkpoints, LoRA, expert offload,
+mixed placement and EPLB retain their existing layout. Missing local weights or scales after activation
+abort loading to prevent incorrect dispatch. To use the original layout, restart with
+`--additional-config '{"enable_static_expert_placement":false}'`.
 
 ### Example
 

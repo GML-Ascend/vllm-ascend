@@ -8,6 +8,8 @@ import torch
 from torch import nn
 
 from vllm_ascend.models.glm5next import model as glm_model
+from vllm_ascend.models.glm5next.ep8_layout import EXPERTS_BY_SLOT
+from vllm_ascend.models.glm5next.expert_placement import ExpertPlacement
 
 _NUM_LOGICAL = 4
 _NUM_REDUNDANT = 2
@@ -132,3 +134,30 @@ def test_target_loader_skips_expert_weight_with_no_local_slot(monkeypatch):
     assert calls == [(1, "w1"), (_NUM_LOGICAL + 1, "w1")]
     assert loaded == set()
     torch.testing.assert_close(param.data, torch.full_like(param.data, -1.0))
+
+
+def test_target_loader_resolves_logical_id_before_recording_success(monkeypatch):
+    model = _target_model(0)
+    param = model.layers[0].mlp.experts.routed_experts.w13_weight
+    # The single synthetic decoder layer stands in for the first sparse layer.
+    plan = ExpertPlacement(0, 0, EXPERTS_BY_SLOT[0])
+    model._expert_placements = {0: plan}
+    logical_id = EXPERTS_BY_SLOT[0][1]
+    _install_mapping(monkeypatch, [(_EXPERT_SUFFIX, _weight_name(logical_id), logical_id, "w1")])
+    weight = torch.tensor([1.0, 2.0])
+    accepted = False
+
+    def load(param, tensor, name, *, expert_id, shard_id, return_success):
+        assert expert_id == 1 and shard_id == "w1" and return_success
+        if accepted:
+            param.data[expert_id].copy_(tensor)
+        return accepted
+
+    param.weight_loader = load
+    key = (logical_id, "gate_proj.weight")
+    assert model.load_weights([(_checkpoint_name(logical_id), weight)]) == set()
+    assert key in plan.missing
+    accepted = True
+    assert model.load_weights([(_checkpoint_name(logical_id), weight)]) == {"layers.0.mlp." + _EXPERT_SUFFIX}
+    assert key not in plan.missing
+    torch.testing.assert_close(param.data[1], weight)

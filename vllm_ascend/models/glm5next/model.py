@@ -81,9 +81,12 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
+from .expert_placement import ExpertPlacement, prepare_placements, resolve_weight
 from .kda import Glm5NextLinearAttention, get_kda_parallel_size
 from .multimodal import (
     Glm5NextMultiModalProcessor,
@@ -657,6 +660,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         # The active slice is fixed after construction; cache it so forward
         # doesn't rebuild the slice (a fresh list) every step.
         self._active_layers = self.layers[self.start_layer : self.end_layer]
+        self._expert_placements: dict[int, ExpertPlacement] = {}
 
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -855,6 +859,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         _pending_wk_fp8 = getattr(self, "_pending_indexer_wk_fp8", {})
         self._pending_indexer_wk_fp8 = _pending_wk_fp8
 
+        placements = getattr(self, "_expert_placements", None)
         for args in weights:
             name, loaded_weight = args[:2]
             kwargs: dict = args[2] if len(args) > 2 else {}
@@ -916,15 +921,20 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                         continue
                     param = params_dict[name_mapped]
                     weight_loader = param.weight_loader
+                    destination = expert_id
+                    if placements:
+                        plan, suffix, destination = resolve_weight(placements, name, expert_id)
                     success = weight_loader(
                         param,
                         loaded_weight,
                         name_mapped,
-                        expert_id=expert_id,
+                        expert_id=destination,
                         shard_id=expert_shard_id,
                         return_success=True,
                     )
                     if success:
+                        if placements:
+                            plan.record(expert_id, suffix)
                         name = name_mapped
                         break
                 else:
@@ -971,6 +981,28 @@ class Glm5NextForCausalLM(nn.Module, HasInnerState, SupportsPP, DeepseekV2Mixtur
         self.logits_processor = LogitsProcessor(self.config.vocab_size, scale=_LOGIT_SCALE)
         self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
         self.set_moe_parameters()
+
+    def get_local_expert_ids_by_layer(self) -> dict[int, set[int]] | None:
+        """Opt in only when the loader supports layer-specific ownership.
+
+        Older loaders never call this method, so both weight loading and
+        dispatch keep the original layout even with pre-filtering enabled.
+        """
+        if not get_current_hardware_profile().supports(HardwareCapability.STATIC_EP8_PLACEMENT):
+            return None
+
+        # Keep quantization backends out of model registration on the driver.
+        from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
+
+        plans = prepare_placements(
+            self.vllm_config, get_ascend_config(), self.model.layers, AscendW8A8DynamicFusedMoEMethod
+        )
+        if not plans:
+            if self.model._expert_placements:
+                raise RuntimeError("Cannot change an active EP8 layout during weight reload")
+            return None
+        self.model._expert_placements = plans
+        return {i: plan.local_ids.copy() for i, plan in plans.items()}
 
     def set_moe_parameters(self):
         self.num_expert_groups = getattr(self.config, "n_group", 1)
@@ -1157,6 +1189,9 @@ class Glm5NextForConditionalGeneration(Glm4vForConditionalGeneration, HasInnerSt
 
     def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
         self.language_model.set_embedding_num_tokens_padded(num_tokens_padded)
+
+    def get_local_expert_ids_by_layer(self) -> dict[int, set[int]] | None:
+        return self.language_model.get_local_expert_ids_by_layer()
 
     def load_weights(self, weights: Iterable[tuple[Any, ...]]) -> set[str]:
         # The visual merger's down_proj already contains the exported rotation.

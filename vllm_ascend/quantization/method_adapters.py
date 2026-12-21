@@ -350,6 +350,9 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
         return self.quant_method.get_eplb_weight_views(layer)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        placement = getattr(layer, "static_expert_placement", None)
+        if placement is not None:
+            placement.finalize(layer.w13_weight.device)
         if hasattr(self.quant_method, "process_weights_after_loading"):
             self.quant_method.process_weights_after_loading(layer)
 
