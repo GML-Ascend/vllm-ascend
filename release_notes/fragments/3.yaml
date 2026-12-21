@@ -1,0 +1,9 @@
+pr: 3
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash on A3 can now spread frequently selected experts across
+      EP8 ranks using a built-in per-layer placement. The layout is enabled
+      by default for compatible TP4 DP2 W8A8 deployments with the matching
+      GML-Ascend vLLM loader. To restore the original placement, set
+      `enable_static_expert_placement` to `false` in `--additional-config`.
