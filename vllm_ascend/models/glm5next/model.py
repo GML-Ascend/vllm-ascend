@@ -17,6 +17,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm.logger import logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -988,18 +989,19 @@ class Glm5NextForCausalLM(nn.Module, HasInnerState, SupportsPP, DeepseekV2Mixtur
         Older loaders never call this method, so both weight loading and
         dispatch keep the original layout even with pre-filtering enabled.
         """
-        if not get_current_hardware_profile().supports(HardwareCapability.STATIC_EP8_PLACEMENT):
-            return None
+        if get_current_hardware_profile().supports(HardwareCapability.STATIC_EXPERT_PLACEMENT):
+            # Keep quantization backends out of model registration on the driver.
+            from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
 
-        # Keep quantization backends out of model registration on the driver.
-        from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
-
-        plans = prepare_placements(
-            self.vllm_config, get_ascend_config(), self.model.layers, AscendW8A8DynamicFusedMoEMethod
-        )
+            plans = prepare_placements(
+                self.vllm_config, get_ascend_config(), self.model.layers, AscendW8A8DynamicFusedMoEMethod
+            )
+        else:
+            logger.info_once("GLM-5.3-Flash static expert placement skipped (unsupported hardware)")
+            plans = {}
         if not plans:
             if self.model._expert_placements:
-                raise RuntimeError("Cannot change an active EP8 layout during weight reload")
+                raise RuntimeError("Cannot change an active expert layout during weight reload")
             return None
         self.model._expert_placements = plans
         return {i: plan.local_ids.copy() for i, plan in plans.items()}

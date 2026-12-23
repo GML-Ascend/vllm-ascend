@@ -4,11 +4,13 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 from torch import nn
 
 from vllm_ascend.models.glm5next import model as glm_model
-from vllm_ascend.models.glm5next.ep8_layout import EXPERTS_BY_SLOT
+from vllm_ascend.models.glm5next.ep8_layout import EXPERTS_BY_SLOT as EP8_LAYOUT
+from vllm_ascend.models.glm5next.ep16_layout import EXPERTS_BY_SLOT as EP16_LAYOUT
 from vllm_ascend.models.glm5next.expert_placement import ExpertPlacement
 
 _NUM_LOGICAL = 4
@@ -136,13 +138,14 @@ def test_target_loader_skips_expert_weight_with_no_local_slot(monkeypatch):
     torch.testing.assert_close(param.data, torch.full_like(param.data, -1.0))
 
 
-def test_target_loader_resolves_logical_id_before_recording_success(monkeypatch):
+@pytest.mark.parametrize(("ep_size", "layout"), [(8, EP8_LAYOUT), (16, EP16_LAYOUT)])
+def test_target_loader_resolves_logical_id_before_recording_success(monkeypatch, ep_size, layout):
     model = _target_model(0)
     param = model.layers[0].mlp.experts.routed_experts.w13_weight
     # The single synthetic decoder layer stands in for the first sparse layer.
-    plan = ExpertPlacement(0, 0, EXPERTS_BY_SLOT[0])
+    plan = ExpertPlacement(0, 0, layout[0], ep_size=ep_size)
     model._expert_placements = {0: plan}
-    logical_id = EXPERTS_BY_SLOT[0][1]
+    logical_id = layout[0][1]
     _install_mapping(monkeypatch, [(_EXPERT_SUFFIX, _weight_name(logical_id), logical_id, "w1")])
     weight = torch.tensor([1.0, 2.0])
     accepted = False

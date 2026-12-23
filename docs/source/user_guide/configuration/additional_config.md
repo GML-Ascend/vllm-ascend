@@ -41,7 +41,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950 DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
-| `enable_static_expert_placement` | bool | `true` | Use the built-in GLM-5.3-Flash EP8 layout for compatible loaders and devices. See [static placement](#static-expert-placement). |
+| `enable_static_expert_placement` | bool | `true` | Select the built-in GLM-5.3-Flash EP8 or EP16 layout on compatible A3 deployments. See [static placement](#static-expert-placement). |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
 | `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
 | `refresh`                           | bool | `False` | Whether to refresh global Ascend configuration content. This is usually used by rlhf or UT/E2E test case. |
@@ -354,16 +354,27 @@ llm = LLM(
 
 ### Static expert placement
 
-On A3, GLM-5.3-Flash with W8A8 dynamic checkpoint weights, TP4, DP2, PP1 and EP8 can use a built-in layout.
-Install the matching GML-Ascend vLLM with `get_local_expert_ids_by_layer` support. No profile file or extra flags are required.
-The default model loader reports `model placement for 42 layers` on activation. It reads the local experts assigned to each
-layer before the quantizer packs them. Dispatch translates the selected expert IDs to those same slots.
-The gate, shared experts, and MTP retain their original behavior.
+Install both GML-Ascend repositories, including the vLLM loader with `get_local_expert_ids_by_layer` support.
+For GLM-5.3-Flash dynamic W8A8 checkpoints on A3, use `--enable-expert-parallel` with linear placement,
+PP1 and PCP1. The loader selects a separate built-in layout for each supported topology.
+No external placement file or additional opt-in is required.
 
-The preset targets layers 3–44 with 288 experts and top-8 routing. Its benefit depends on routing skew.
-Older loaders, non-linear placement, other topologies, pre-sharded checkpoints, LoRA, expert offload,
-mixed placement and EPLB retain their existing layout. Missing local weights or scales after activation
-abort loading to prevent incorrect dispatch. To use the original layout, restart with
+| A3 cards (two ranks per card) | Parallel settings | Layout | Local experts per sparse layer |
+| --- | --- | --- | --- |
+| 4 | `--tensor-parallel-size 4 --data-parallel-size 2` | EP8 | 36 |
+| 8 | `--tensor-parallel-size 4 --data-parallel-size 4` | EP16 | 18 |
+
+Check for `static expert placement selected TP4 DP2 EP8` or `static expert placement selected TP4 DP4 EP16`
+and the loader message `model placement for 42 layers`. A successful startup alone does not confirm selection.
+When the loader calls the model but a compatibility check fails, look for `static expert placement skipped`.
+Older loaders never request the layout. Other topologies (including TP8 DP2), pre-sharded checkpoints,
+LoRA, expert offload, mixed placement and EPLB keep their existing behavior.
+
+Each preset redistributes the 288 routed experts in layers 3–44. Weight loading and top-8 dispatch use the same
+permutation. The gate, shared experts and MTP keep their original behavior. Missing local weights or scales
+abort loading before repacking. Keep any external cache of packed weights separate for each placement.
+Throughput depends on routing skew and the cost of translating expert IDs. Compare on the same devices and
+workload. To restore the original layout, restart with
 `--additional-config '{"enable_static_expert_placement":false}'`.
 
 ### Example

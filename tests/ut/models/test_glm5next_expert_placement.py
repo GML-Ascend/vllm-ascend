@@ -6,22 +6,30 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.model_executor.model_loader import ep_weight_filter
 
-from vllm_ascend.models.glm5next.ep8_layout import EXPERTS_BY_SLOT
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models.glm5next import model as glm_model
+from vllm_ascend.models.glm5next.ep8_layout import EXPERTS_BY_SLOT as EP8_LAYOUT
+from vllm_ascend.models.glm5next.ep16_layout import EXPERTS_BY_SLOT as EP16_LAYOUT
 from vllm_ascend.models.glm5next.expert_placement import ExpertPlacement, prepare_placements, resolve_weight
+from vllm_ascend.quantization.methods.w8a8 import w8a8_dynamic
+
+_PRESETS = [(8, EP8_LAYOUT), (16, EP16_LAYOUT)]
 
 
 class _Scheme:
     pass
 
 
-def _stack(rank=0):
+def _stack(rank=0, ep_size=8):
     pc = SimpleNamespace(
         enable_expert_parallel=True,
         enable_eplb=False,
         expert_placement_strategy="linear",
         tensor_parallel_size=4,
-        data_parallel_size=2,
+        data_parallel_size=ep_size // 4,
         pipeline_parallel_size=1,
         prefill_context_parallel_size=1,
     )
@@ -46,40 +54,47 @@ def _stack(rank=0):
             layer.mlp.experts = torch.nn.Module()
             layer.mlp.experts.routed_experts = SimpleNamespace(
                 quant_method=SimpleNamespace(quant_method=_Scheme()),
-                moe_config=SimpleNamespace(ep_size=8, ep_rank=rank, num_experts=288, num_local_experts=36),
+                moe_config=SimpleNamespace(
+                    ep_size=ep_size, ep_rank=rank, num_experts=288, num_local_experts=288 // ep_size
+                ),
+                expert_placement_strategy="linear",
                 global_redundant_expert_num=0,
             )
         layers.append(layer)
     return config, ascend, layers
 
 
-def test_all_slots_load_and_dispatch_to_the_same_logical_expert():
+@pytest.mark.parametrize(("ep_size", "layout"), _PRESETS)
+def test_all_slots_load_and_dispatch_to_the_same_logical_expert(ep_size, layout):
     ids = torch.arange(288, dtype=torch.int32).reshape(36, 8)
     loaded = torch.full((42, 288), -1, dtype=torch.int32)
-    for rank in range(8):
-        config, ascend, layers = _stack(rank)
+    local_count = 288 // ep_size
+    expected = torch.tensor(layout)
+    for rank in range(ep_size):
+        config, ascend, layers = _stack(rank, ep_size)
         plans = prepare_placements(config, ascend, layers, _Scheme)
         assert set(plans) == set(range(3, 45))
         for i, plan in plans.items():
             assert plan is layers[i].mlp.experts.routed_experts.static_expert_placement
-            assert len(plan.local_ids) == 36
+            start = rank * local_count
+            assert plan.local_ids == set(layout[i - 3][start : start + local_count])
             for expert in plan.local_ids:
                 for proj in ("gate_proj", "up_proj", "down_proj"):
                     for kind in ("weight", "weight_scale"):
                         key = f"layers.{i}.mlp.experts.{expert}.{proj}.{kind}"
                         selected, suffix, slot = resolve_weight(plans, key, expert)
-                        assert selected is plan and slot // 36 == rank
+                        assert selected is plan and slot // local_count == rank
                         selected.record(expert, suffix)
                         loaded[i - 3, slot] = expert
             plan.finalize(ids.device)
             assert plan.remap(ids[:0]).shape == (0, 8)
-    assert torch.equal(loaded, torch.tensor(EXPERTS_BY_SLOT))
-    for i, plan in plans.items():
-        slots = plan.remap(ids)
-        assert slots.dtype == torch.int32
-        assert torch.equal(loaded[i - 3, slots.long()], ids)
+            slots = plan.remap(ids)
+            assert slots.dtype == torch.int32
+            assert torch.equal(expected[i - 3, slots.long()], ids)
+    assert torch.equal(loaded, expected)
 
 
+@pytest.mark.parametrize("ep_size", [8, 16])
 @pytest.mark.parametrize(
     "reason",
     [
@@ -88,6 +103,11 @@ def test_all_slots_load_and_dispatch_to_the_same_logical_expert():
         "round_robin",
         "tp",
         "pp",
+        "pcp",
+        "ep_size",
+        "rank",
+        "local_count",
+        "backend_strategy",
         "draft",
         "offline_quant",
         "layers",
@@ -100,8 +120,8 @@ def test_all_slots_load_and_dispatch_to_the_same_logical_expert():
         "lora",
     ],
 )
-def test_unsupported_layout_never_partially_activates(reason):
-    config, ascend, layers = _stack()
+def test_unsupported_layout_never_partially_activates(reason, ep_size):
+    config, ascend, layers = _stack(ep_size=ep_size)
     pc = config.parallel_config
     last = layers[-1].mlp.experts.routed_experts
     obj, field, value = {
@@ -110,6 +130,11 @@ def test_unsupported_layout_never_partially_activates(reason):
         "round_robin": (pc, "expert_placement_strategy", "round_robin"),
         "tp": (pc, "tensor_parallel_size", 8),
         "pp": (pc, "pipeline_parallel_size", 2),
+        "pcp": (pc, "prefill_context_parallel_size", 2),
+        "ep_size": (last.moe_config, "ep_size", 16 if ep_size == 8 else 8),
+        "rank": (last.moe_config, "ep_rank", 1),
+        "local_count": (last.moe_config, "num_local_experts", 288 // ep_size - 1),
+        "backend_strategy": (last, "expert_placement_strategy", "round_robin"),
         "draft": (config.model_config, "runner_type", "draft"),
         "offline_quant": (last.quant_method, "quant_method", object()),
         "layers": (config.model_config.hf_text_config, "mlp_layer_types", ["sparse"] * 45),
@@ -126,18 +151,73 @@ def test_unsupported_layout_never_partially_activates(reason):
     assert all(not hasattr(layer.mlp.experts.routed_experts, "static_expert_placement") for layer in layers[3:])
 
 
-def test_missing_scale_and_malformed_checkpoint_are_rejected():
-    plan = ExpertPlacement(3, 0, EXPERTS_BY_SLOT[0])
+@pytest.mark.parametrize(("ep_size", "layout"), _PRESETS)
+def test_missing_scale_and_malformed_checkpoint_are_rejected(ep_size, layout):
+    plan = ExpertPlacement(3, 0, layout[0], ep_size=ep_size)
     for eid, suffix in list(plan.missing):
-        if eid != EXPERTS_BY_SLOT[0][0] or suffix != "up_proj.weight_scale":
+        if eid != layout[0][0] or suffix != "up_proj.weight_scale":
             plan.record(eid, suffix)
     with pytest.raises(RuntimeError, match="1 missing.*up_proj.weight_scale"):
         plan.finalize(torch.device("cpu"))
-    with pytest.raises(RuntimeError, match="before EP8 weight validation"):
+    with pytest.raises(RuntimeError, match=f"before EP{ep_size} weight validation"):
         plan.remap(torch.zeros(1, dtype=torch.int32))
     with pytest.raises(RuntimeError, match="non-local"):
-        plan.record(EXPERTS_BY_SLOT[0][36], "up_proj.weight")
+        plan.record(layout[0][288 // ep_size], "up_proj.weight")
     with pytest.raises(ValueError, match="Unexpected"):
         resolve_weight({3: plan}, "layers.3.mlp.experts.0.up_proj.weight", 1)
     with pytest.raises(ValueError, match="Invalid"):
-        ExpertPlacement(3, 0, (0,) * 288)
+        ExpertPlacement(3, 0, (0,) * 288, ep_size=ep_size)
+    with pytest.raises(ValueError, match="Invalid"):
+        ExpertPlacement(3, ep_size, layout[0], ep_size=ep_size)
+
+
+@pytest.mark.parametrize("ep_size", [8, 16])
+def test_same_ep_size_with_different_parallelism_does_not_select_a_preset(ep_size):
+    config, ascend, layers = _stack(ep_size=ep_size)
+    config.parallel_config.tensor_parallel_size = 8
+    config.parallel_config.data_parallel_size = ep_size // 8
+    assert prepare_placements(config, ascend, layers, _Scheme) == {}
+
+
+def test_reload_cannot_switch_from_ep8_to_ep16():
+    config, ascend, layers = _stack()
+    original = prepare_placements(config, ascend, layers, _Scheme)
+    config.parallel_config.data_parallel_size = 4
+    for layer in layers[3:]:
+        moe = layer.mlp.experts.routed_experts.moe_config
+        moe.ep_size = 16
+        moe.num_local_experts = 18
+    with pytest.raises(RuntimeError, match="active expert layout"):
+        prepare_placements(config, ascend, layers, _Scheme)
+    for i, plan in original.items():
+        assert layers[i].mlp.experts.routed_experts.static_expert_placement is plan
+
+
+@pytest.mark.skipif(not hasattr(ep_weight_filter, "get_layer_expert_ids"), reason="requires the GML layer-aware loader")
+@pytest.mark.parametrize(("ep_size", "layout"), _PRESETS)
+def test_loader_uses_the_same_local_experts_as_dispatch(monkeypatch, ep_size, layout):
+    # Exercise both model wrappers on the last rank so a hardcoded EP8 slice cannot pass for EP16.
+    cfg, ascend, layers = _stack(rank=ep_size - 1, ep_size=ep_size)
+    monkeypatch.setattr(glm_model, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
+    monkeypatch.setattr(glm_model, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr(w8a8_dynamic, "AscendW8A8DynamicFusedMoEMethod", _Scheme)
+    text = glm_model.Glm5NextForCausalLM.__new__(glm_model.Glm5NextForCausalLM)
+    torch.nn.Module.__init__(text)
+    text.vllm_config = cfg
+    text.model = SimpleNamespace(layers=layers, _expert_placements={})
+    model = glm_model.Glm5NextForConditionalGeneration.__new__(glm_model.Glm5NextForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.language_model = text
+
+    ownership = ep_weight_filter.get_layer_expert_ids(model, 288)
+    assert ownership is not None
+    for i, row in enumerate(layout, 3):
+        plan = layers[i].mlp.experts.routed_experts.static_expert_placement
+        assert ownership[i] == plan.local_ids == set(row[-(288 // ep_size) :])
+        for logical in (row[0], row[-1]):
+            prefix = f"model.language_model.layers.{i}.mlp.experts.{logical}.gate_proj"
+            assert ep_weight_filter.should_skip_weight(prefix + ".weight", ownership) == (logical == row[0])
+            assert not ep_weight_filter.should_skip_weight(prefix + ".weight_scale", ownership)
+    ascend.enable_static_expert_placement = False
+    with pytest.raises(RuntimeError, match="active expert layout"):
+        ep_weight_filter.get_layer_expert_ids(model, 288)

@@ -72,8 +72,8 @@ class HardwareCapability(Enum):
     SCATTER_ND_FP8_CACHE_STORE = auto()
     # Allow the CANN MegaMoe fused-MC2 path when its model, EP, and config checks pass.
     CANN_MEGAMOE = auto()
-    # Static EP8 assignment for the GLM-5.3-Flash W8A8 stack.
-    STATIC_EP8_PLACEMENT = auto()
+    # Per-layer static placement for the GLM-5.3-Flash W8A8 stack.
+    STATIC_EXPERT_PLACEMENT = auto()
     # Allow A5 MegaMoe's MXFP-only path and its A5-specific calling conventions.
     CANN_MEGAMOE_MXFP = auto()
     # Fuse the shared expert into the MegaMoe operator (enable_fused_mc2=3).
@@ -422,7 +422,7 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.MC2_FULLMESH_V2_COMM,
     HardwareCapability.MM_REDUCE_SCATTER_BF16,
     HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
-    HardwareCapability.STATIC_EP8_PLACEMENT,
+    HardwareCapability.STATIC_EXPERT_PLACEMENT,
     HardwareCapability.RMS_NORM_CAST,
 }
 _DEFAULT_WORKER_CLS = "vllm_ascend.worker.worker.NPUWorker"
