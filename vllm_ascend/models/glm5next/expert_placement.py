@@ -25,9 +25,9 @@ _TOP_K = 8
 # Key by (TP, DP). Equal EP sizes need not have the same parallel topology.
 _LAYOUTS = MappingProxyType({(4, 2): EP8_LAYOUT, (4, 4): EP16_LAYOUT})
 _EXPERT_KEY = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.experts\.(\d+)\.(.+)$")
-_REQUIRED = frozenset(
-    f"{proj}.{part}" for proj in ("gate_proj", "up_proj", "down_proj") for part in ("weight", "weight_scale")
-)
+_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+_REQUIRED = frozenset(f"{proj}.{part}" for proj in _PROJECTIONS for part in ("weight", "weight_scale"))
+_OFFSETS = frozenset(f"{proj}.weight_offset" for proj in _PROJECTIONS)
 
 
 class ExpertPlacement:
@@ -46,21 +46,30 @@ class ExpertPlacement:
         for slot, logical_id in enumerate(experts):
             self.slots[logical_id] = slot
         self.missing = {(eid, suffix) for eid in self.local_ids for suffix in _REQUIRED}
+        self._has_offsets = False
         self.lookup: torch.Tensor | None = None
 
     def record(self, logical_id: int, suffix: str) -> None:
         if logical_id not in self.local_ids:
             raise RuntimeError(f"Loaded non-local expert {logical_id} in layer {self.layer}")
+        # Symmetric checkpoints can omit offsets. Once one is loaded, require
+        # a complete set for this layer and rank, regardless of shard order.
+        if not self._has_offsets and suffix in _OFFSETS:
+            self._has_offsets = True
+            self.missing.update((eid, part) for eid in self.local_ids for part in _OFFSETS)
         self.missing.discard((logical_id, suffix))
 
-    def finalize(self, device: torch.device) -> None:
+    def finalize(self, layer: torch.nn.Module) -> None:
         # Check before the quantizer repacks or releases the checkpoint weights.
         if self.missing:
             raise RuntimeError(
                 f"Incomplete EP{self.ep_size} weights in layer {self.layer}, rank {self.rank}: "
                 f"{len(self.missing)} missing, e.g. {min(self.missing)}"
             )
-        self.lookup = torch.tensor(self.slots, device=device, dtype=torch.int32)
+        if not self._has_offsets:
+            layer.w13_weight_offset.zero_()
+            layer.w2_weight_offset.zero_()
+        self.lookup = torch.tensor(self.slots, device=layer.w13_weight.device, dtype=torch.int32)
 
     def remap(self, ids: torch.Tensor) -> torch.Tensor:
         if self.lookup is None:

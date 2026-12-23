@@ -139,7 +139,8 @@ def test_target_loader_skips_expert_weight_with_no_local_slot(monkeypatch):
 
 
 @pytest.mark.parametrize(("ep_size", "layout"), [(8, EP8_LAYOUT), (16, EP16_LAYOUT)])
-def test_target_loader_resolves_logical_id_before_recording_success(monkeypatch, ep_size, layout):
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_top_level_loader_resolves_logical_id_before_recording_success(monkeypatch, ep_size, layout, multimodal):
     model = _target_model(0)
     param = model.layers[0].mlp.experts.routed_experts.w13_weight
     # The single synthetic decoder layer stands in for the first sparse layer.
@@ -157,10 +158,23 @@ def test_target_loader_resolves_logical_id_before_recording_success(monkeypatch,
         return accepted
 
     param.weight_loader = load
+    # Run the actual top-level loader, including the multimodal checkpoint mapper.
+    text = glm_model.Glm5NextForCausalLM.__new__(glm_model.Glm5NextForCausalLM)
+    nn.Module.__init__(text)
+    text.model = model
+    if multimodal:
+        root = glm_model.Glm5NextForConditionalGeneration.__new__(glm_model.Glm5NextForConditionalGeneration)
+        nn.Module.__init__(root)
+        root.language_model = text
+        prefix, target = "model.language_model.", "language_model.model."
+    else:
+        root = text
+        prefix = target = "model."
+    checkpoint = prefix + _checkpoint_name(logical_id)
     key = (logical_id, "gate_proj.weight")
-    assert model.load_weights([(_checkpoint_name(logical_id), weight)]) == set()
+    assert root.load_weights([(checkpoint, weight)]) == set()
     assert key in plan.missing
     accepted = True
-    assert model.load_weights([(_checkpoint_name(logical_id), weight)]) == {"layers.0.mlp." + _EXPERT_SUFFIX}
+    assert root.load_weights([(checkpoint, weight)]) == {target + "layers.0.mlp." + _EXPERT_SUFFIX}
     assert key not in plan.missing
     torch.testing.assert_close(param.data[1], weight)

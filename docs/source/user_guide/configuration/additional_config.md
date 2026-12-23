@@ -372,7 +372,10 @@ LoRA, expert offload, mixed placement and EPLB keep their existing behavior.
 
 Each preset redistributes the 288 routed experts in layers 3–44. Weight loading and top-8 dispatch use the same
 permutation. The gate, shared experts and MTP keep their original behavior. Missing local weights or scales
-abort loading before repacking. Keep any external cache of packed weights separate for each placement.
+abort loading before repacking. For each layer and rank, symmetric W8A8 checkpoints can omit all expert
+weight offsets. The loader initializes both offset buffers to zero in that case. If the checkpoint supplies
+any local offsets, it must supply all three projections for every local expert in that layer.
+Keep any external cache of packed weights separate for each placement.
 Throughput depends on routing skew and the cost of translating expert IDs. Compare on the same devices and
 workload. To restore the original layout, restart with
 `--additional-config '{"enable_static_expert_placement":false}'`.

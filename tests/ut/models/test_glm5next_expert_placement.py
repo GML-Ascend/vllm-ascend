@@ -80,13 +80,13 @@ def test_all_slots_load_and_dispatch_to_the_same_logical_expert(ep_size, layout)
             assert plan.local_ids == set(layout[i - 3][start : start + local_count])
             for expert in plan.local_ids:
                 for proj in ("gate_proj", "up_proj", "down_proj"):
-                    for kind in ("weight", "weight_scale"):
+                    for kind in ("weight", "weight_scale", "weight_offset"):
                         key = f"layers.{i}.mlp.experts.{expert}.{proj}.{kind}"
                         selected, suffix, slot = resolve_weight(plans, key, expert)
                         assert selected is plan and slot // local_count == rank
                         selected.record(expert, suffix)
                         loaded[i - 3, slot] = expert
-            plan.finalize(ids.device)
+            plan.finalize(SimpleNamespace(w13_weight=ids))
             assert plan.remap(ids[:0]).shape == (0, 8)
             slots = plan.remap(ids)
             assert slots.dtype == torch.int32
@@ -152,13 +152,39 @@ def test_unsupported_layout_never_partially_activates(reason, ep_size):
 
 
 @pytest.mark.parametrize(("ep_size", "layout"), _PRESETS)
+@pytest.mark.parametrize("offsets", ["omitted", "complete", "partial"])
+def test_local_offsets_before_repacking(ep_size, layout, offsets):
+    plan = ExpertPlacement(3, 0, layout[0], ep_size=ep_size)
+    layer = torch.nn.Module()
+    layer.w13_weight = torch.empty(1)
+    layer.w13_weight_offset = torch.full((288 // ep_size, 2, 1), 7.0)
+    layer.w2_weight_offset = torch.full((288 // ep_size, 1, 1), 7.0)
+    for eid in plan.local_ids:
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            plan.record(eid, f"{proj}.weight")
+            plan.record(eid, f"{proj}.weight_scale")
+            if offsets != "omitted" and not (offsets == "partial" and eid == layout[0][0] and proj == "up_proj"):
+                plan.record(eid, f"{proj}.weight_offset")
+
+    if offsets == "partial":
+        with pytest.raises(RuntimeError, match="1 missing.*up_proj.weight_offset"):
+            plan.finalize(layer)
+        assert plan.lookup is None
+        return
+    plan.finalize(layer)
+    expected = 0.0 if offsets == "omitted" else 7.0
+    assert torch.all(layer.w13_weight_offset == expected)
+    assert torch.all(layer.w2_weight_offset == expected)
+
+
+@pytest.mark.parametrize(("ep_size", "layout"), _PRESETS)
 def test_missing_scale_and_malformed_checkpoint_are_rejected(ep_size, layout):
     plan = ExpertPlacement(3, 0, layout[0], ep_size=ep_size)
     for eid, suffix in list(plan.missing):
         if eid != layout[0][0] or suffix != "up_proj.weight_scale":
             plan.record(eid, suffix)
     with pytest.raises(RuntimeError, match="1 missing.*up_proj.weight_scale"):
-        plan.finalize(torch.device("cpu"))
+        plan.finalize(torch.nn.Module())
     with pytest.raises(RuntimeError, match=f"before EP{ep_size} weight validation"):
         plan.remap(torch.zeros(1, dtype=torch.int32))
     with pytest.raises(RuntimeError, match="non-local"):
