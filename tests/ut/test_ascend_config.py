@@ -609,6 +609,7 @@ class TestAscendConfig(TestBase):
         self.assertFalse(ascend_config.multistream_overlap_shared_expert)
         self.assertFalse(ascend_config.enable_kv_nz)
         self.assertEqual(ascend_config.weight_nz_mode, 1)
+        self.assertTrue(ascend_config.enable_static_expert_placement)
         # 0 = let the MegaMoe operator auto-compute the receive capacity.
         self.assertEqual(ascend_config.mega_moe_max_tokens, 0)
 
@@ -723,6 +724,7 @@ class TestAscendConfig(TestBase):
             },
             "multistream_overlap_shared_expert": True,
             "enable_force_eplb": True,
+            "enable_static_expert_placement": False,
             "eplb_config": {"load_collection_phase": "decode"},
             "refresh": True,
             "enable_kv_nz": False,
@@ -734,6 +736,7 @@ class TestAscendConfig(TestBase):
         self.assertEqual(ascend_config.eplb_config.load_collection_phase, "decode")
         self.assertTrue(ascend_config.multistream_overlap_shared_expert)
         self.assertTrue(ascend_config.enable_force_eplb)
+        self.assertFalse(ascend_config.enable_static_expert_placement)
         self.assertEqual(ascend_config.mega_moe_max_tokens, 32768)
 
         ascend_compilation_config = ascend_config.ascend_compilation_config

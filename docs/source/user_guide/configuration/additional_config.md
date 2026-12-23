@@ -41,6 +41,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950 DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
+| `enable_static_expert_placement` | bool | `true` | Select the built-in GLM-5.3-Flash EP8 or EP16 layout on compatible A3 deployments. See [static placement](#static-expert-placement). |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
 | `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
 | `refresh`                           | bool | `False` | Whether to refresh global Ascend configuration content. This is usually used by rlhf or UT/E2E test case. |
@@ -350,6 +351,34 @@ llm = LLM(
 | `--attention-backend FLASH_ATTN` for FA3 consistency mode | `"rl_config": {"enabled": true, "enable_training_consistency": true}` |
 | top-level `"weight_nz_mode": 0` for RL | `"rl_config": {"enabled": true}` |
 | top-level `"enable_sleep_mode_extra_cleanup": true` | `"rl_config": {"enabled": true, "sleep_mode_extra_cleanup": true}` |
+
+### Static expert placement
+
+Install both GML-Ascend repositories, including the vLLM loader with `get_local_expert_ids_by_layer` support.
+For GLM-5.3-Flash dynamic W8A8 checkpoints on A3, use `--enable-expert-parallel` with linear placement,
+PP1 and PCP1. The loader selects a separate built-in layout for each supported topology.
+No external placement file or additional opt-in is required.
+
+| A3 cards (two ranks per card) | Parallel settings | Layout | Local experts per sparse layer |
+| --- | --- | --- | --- |
+| 4 | `--tensor-parallel-size 4 --data-parallel-size 2` | EP8 | 36 |
+| 8 | `--tensor-parallel-size 4 --data-parallel-size 4` | EP16 | 18 |
+
+Check for `static expert placement selected TP4 DP2 EP8` or `static expert placement selected TP4 DP4 EP16`
+and the loader message `model placement for 42 layers`. A successful startup alone does not confirm selection.
+When the loader calls the model but a compatibility check fails, look for `static expert placement skipped`.
+Older loaders never request the layout. Other topologies (including TP8 DP2), pre-sharded checkpoints,
+LoRA, expert offload, mixed placement and EPLB keep their existing behavior.
+
+Each preset redistributes the 288 routed experts in layers 3–44. Weight loading and top-8 dispatch use the same
+permutation. The gate, shared experts and MTP keep their original behavior. Missing local weights or scales
+abort loading before repacking. For each layer and rank, symmetric W8A8 checkpoints can omit all expert
+weight offsets. The loader initializes both offset buffers to zero in that case. If the checkpoint supplies
+any local offsets, it must supply all three projections for every local expert in that layer.
+Keep any external cache of packed weights separate for each placement.
+Throughput depends on routing skew and the cost of translating expert IDs. Compare on the same devices and
+workload. To restore the original layout, restart with
+`--additional-config '{"enable_static_expert_placement":false}'`.
 
 ### Example
 

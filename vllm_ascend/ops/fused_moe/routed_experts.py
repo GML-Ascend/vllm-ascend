@@ -618,6 +618,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             enable_force_load_balance=enable_force_load_balance,
             input_ids=input_ids,
         )
+        placement = getattr(self, "static_expert_placement", None)
+        if placement is not None:
+            topk_ids = placement.remap(topk_ids)
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
         try:
