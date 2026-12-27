@@ -1,0 +1,8 @@
+pr: 2
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash prefill on A3 now normalizes compatible packed Q/K
+      projections while copying them for chunk KDA. This is enabled by default
+      for supported BF16 layouts with 2,176–16,384 tokens and Triton.
+      To keep the previous path, set `enable_chunk_kda_qk_norm` to `false` in `--additional-config`.
