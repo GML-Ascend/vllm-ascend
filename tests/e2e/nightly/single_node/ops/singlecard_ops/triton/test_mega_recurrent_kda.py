@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from itertools import accumulate
+from pathlib import Path
 
 import pytest
 import torch
 import torch_npu  # noqa: F401
 
+import vllm_ascend
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.glm5next.omok import load_operator
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import recurrent_kda
 from vllm_ascend.ops.triton.kda.kda import rms_norm_gated
@@ -30,9 +33,15 @@ pytestmark = pytest.mark.skipif(
         ([3, 1], [4, 1]),
     ],
 )
+@pytest.mark.parametrize("backend", ["triton", "ascendc", "ascendc_raw"])
 @torch.inference_mode()
-def test_mega_recurrent_kda(lengths, accepted):
+def test_mega_recurrent_kda(lengths, accepted, backend):
     """Match full-width causal prefixes, including short rows after four accepts."""
+    op = mega_recurrent_kda
+    if backend.startswith("ascendc"):
+        if not Path(vllm_ascend.__file__).with_name("libomok_a3.so").is_file():
+            pytest.skip("Build the optional A3 OMOK extension to exercise the AscendC backend")
+        op = load_operator()
     generator = torch.Generator().manual_seed(32)
     heads, dim = 16, 128
     width = heads * dim
@@ -64,6 +73,10 @@ def test_mega_recurrent_kda(lengths, accepted):
     # A gap at each page boundary exposes accidental dense cache addressing.
     conv = random_input(tokens + 1, 7, 3 * width)
     state = random_input(tokens + 1, heads + 1, dim, dim)
+    # Unused convolution pages may contain arbitrary NaN payloads. Test
+    # these bitwise, independently of the live history rows.
+    if backend.startswith("ascendc"):
+        conv[batch + 1 :].fill_(float("nan"))
     ref_conv, ref_state = conv.clone(), state.clone()
     full_starts = ints(list(range(0, tokens + 1, 4)))
     pages = [[1 + i + j * batch for j in range(4)] for i in range(batch)]
@@ -90,7 +103,7 @@ def test_mega_recurrent_kda(lengths, accepted):
         for page in row[length:]:
             ref_state[page].copy_(state[page])
     x, beta = split(packed.index_select(0, keep))
-    actual = mega_recurrent_kda(
+    actual = op(
         x,
         weight,
         conv[:, :6],
@@ -106,10 +119,15 @@ def test_mega_recurrent_kda(lengths, accepted):
         previous,
         -5.0,
         1e-5,
+        *([False] if backend == "ascendc_raw" else []),
     )
-    torch.testing.assert_close(actual.cpu(), expected.index_select(0, keep).cpu(), rtol=2**-6, atol=2**-6)
-    torch.testing.assert_close(conv.cpu(), ref_conv.cpu(), rtol=0, atol=0)
-    torch.testing.assert_close(state.cpu(), ref_state.cpu(), rtol=2**-6, atol=2**-6)
+    if backend == "ascendc_raw":
+        torch.testing.assert_close(actual.cpu(), raw.squeeze(0).index_select(0, keep).cpu(), rtol=0, atol=0)
+    else:
+        torch.testing.assert_close(actual.cpu(), expected.index_select(0, keep).cpu(), rtol=2**-6, atol=2**-6)
+    torch.testing.assert_close(conv.cpu().view(torch.int16), ref_conv.cpu().view(torch.int16), rtol=0, atol=0)
+    tolerance = 0 if backend.startswith("ascendc") else 2**-6
+    torch.testing.assert_close(state.cpu(), ref_state.cpu(), rtol=tolerance, atol=tolerance)
     untouched = [0] + [page for row, length in zip(pages, lengths) for page in row[length:]]
     torch.testing.assert_close(state.cpu()[untouched], ref_state.cpu()[untouched], rtol=0, atol=0)
     torch.testing.assert_close(state[:, heads:].cpu(), ref_state[:, heads:].cpu(), rtol=0, atol=0)

@@ -180,6 +180,7 @@ class AscendFusionConfig:
 
     fusion_ops_gmmswigluquant: bool = True
     enable_mega_recurrent_kda: bool = False
+    enable_omok_kda: bool = False
 
 
 @config(config=ConfigDict(frozen=True))
