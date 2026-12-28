@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import replace
 from functools import partial
 from itertools import takewhile
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -16,6 +18,9 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from .expert_offload_config import validate_expert_offload_layer
 from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor
 from .expert_weight_transfer import TorchExpertTransfer
+from .pressure import MissReporter
+from .sparse_pipeline import SparsePipeline
+from .tiered_policy import TieredPolicy, write_profile
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import DSparkExpertPool
@@ -60,6 +65,18 @@ class MXFPExpertAdapter:
         return {name: getattr(temporary_layer, name).detach() for name in self.output_names}
 
 
+class TieredExpertAdapter(MXFPExpertAdapter):
+    """Pack TP-local weights with native Ascend postprocessing, including NZ padding."""
+
+    def __init__(self, layer, quant_scheme):
+        super().__init__(layer, quant_scheme)
+        self.tensor_names = ("w13_weight", "w2_weight")
+        self.output_names = self.tensor_names
+        if hasattr(layer, "w13_weight_scale"):
+            self.tensor_names += ("w13_weight_scale", "w2_weight_scale", "w13_weight_offset", "w2_weight_offset")
+            self.output_names += ("w13_weight_scale_fp32", "w2_weight_scale")
+
+
 class HostExpertStore:
     """Owned checkpoint tensors and prepared physical bytes."""
 
@@ -89,8 +106,10 @@ class HostExpertStore:
         import torch_npu
 
         prepared: dict[str, PreparedExpertTensor] = {}
-        for expert_id in range(self.num_experts):
-            expert_weights = adapter.load_experts(self, (expert_id,), device)
+        width = EXPERTS_PER_HOST_CHUNK if isinstance(adapter, TieredExpertAdapter) else 1
+        for expert_id in range(0, self.num_experts, width):
+            count = min(width, self.num_experts - expert_id)
+            expert_weights = adapter.load_experts(self, tuple(range(expert_id, expert_id + count)), device)
             # Loading only: complete format conversion before reading its storage.
             torch.npu.current_stream(device).synchronize()
             for name, tensor in expert_weights.items():
@@ -101,8 +120,9 @@ class HostExpertStore:
                         f"expert offload requires zero-offset native tensors; {name} for expert {expert_id} "
                         f"has storage offset {tensor.storage_offset()}"
                     )
-                expert_bytes = int(torch_npu.get_storage_size(tensor)) * tensor.element_size()
-                if not 0 < expert_bytes <= tensor.untyped_storage().nbytes():
+                size = int(torch_npu.get_storage_size(tensor)) * tensor.element_size()
+                expert_bytes, remainder = divmod(size, count)
+                if remainder or not 0 < size <= tensor.untyped_storage().nbytes():
                     raise ValueError(f"invalid native storage size for {name} of expert {expert_id}: {expert_bytes}")
                 if expert_id > 0 and expert_bytes != prepared[name].expert_bytes:
                     raise ValueError(f"inconsistent native expert storage size for {name} of expert {expert_id}")
@@ -128,9 +148,9 @@ class HostExpertStore:
                 chunk, row = prepared[name].source_chunk(expert_id)
                 error = acl.rt.memcpy(
                     chunk[row].data_ptr(),
-                    expert_bytes,
+                    size,
                     tensor.data_ptr(),
-                    expert_bytes,
+                    size,
                     ACL_MEMCPY_DEVICE_TO_HOST,
                 )
                 if error:
@@ -157,7 +177,15 @@ class LayerOffloadBinding:
         self.num_slots = expert_offload_config.num_device_experts
         self.top_k = layer.top_k
         self.device = torch.device(layer.moe_config.device)
-        self.adapter = MXFPExpertAdapter(layer, quant_scheme)
+        self.options = expert_offload_config
+        adapter = TieredExpertAdapter if self.options.tiered else MXFPExpertAdapter
+        self.adapter = adapter(layer, quant_scheme)
+        self.policy = None
+        self.ready = None
+        if self.options.tiered and self.options.eviction_policy == "heat":
+            path = self.options.prior_path
+            prior = json.loads(Path(path).read_text()).get(self.layer_name) if path else None
+            self.policy = TieredPolicy(self.num_experts, self.num_slots, prior, bool(self.options.profile_path))
         self.host_store = HostExpertStore(layer, self.adapter.tensor_names)
         self.slot_to_expert: tuple[int, ...]
         self.manager: ExpertOffloadManager | None = None
@@ -173,8 +201,9 @@ class LayerOffloadBinding:
         return None
 
     def initialize_storage(self, layer) -> None:
-        self.host_store.copy_from_layer(layer, pin_memory=self.device.type == "npu")
-        self.resident = self.adapter.load_experts(self.host_store, range(self.num_slots), self.device)
+        self.host_store.copy_from_layer(layer, pin_memory=self.device.type == "npu" and not self.options.tiered)
+        order = self.policy.seed if self.policy else tuple(range(self.num_slots))
+        self.resident = self.adapter.load_experts(self.host_store, order, self.device)
         if self.device.type == "npu":
             torch.npu.current_stream(self.device).synchronize()
             self.host_store.convert_to_native_layout(self.adapter, self.device)
@@ -185,8 +214,38 @@ class LayerOffloadBinding:
         )
         # Preserve Parameter objects and their loader metadata.
         for name, tensor in self.resident.items():
-            getattr(layer, name).data = tensor
-        self.slot_to_expert = tuple(range(self.num_slots))
+            if hasattr(layer, name):
+                getattr(layer, name).data = tensor
+            else:
+                setattr(layer, name, tensor)
+        self.slot_to_expert = order
+        self.mapping.update(order)
+        if self.options.tiered and self.device.type == "npu":
+            self.validate_layout(self.resident)
+            self.mapping.device_map.copy_(self.mapping.host_map)
+
+    def validate_layout(self, weights):
+        import torch_npu
+
+        for name, prepared in self.host_store.prepared.items():
+            tensor = weights[name]
+            physical = int(torch_npu.get_storage_size(tensor)) * tensor.element_size()
+            if tensor.storage_offset() or physical != prepared.expert_bytes * tensor.shape[0]:
+                raise ValueError(f"non-uniform native expert layout for {name}")
+
+    def prefetch(self, source, routes, stream):
+        selected = self.policy.predict(source, routes, self.slot_to_expert)
+        if not selected:
+            return
+        order, loads = self.policy.plan(self.slot_to_expert, selected, speculative=True)
+        if loads:
+            stream.wait_stream(torch.npu.current_stream(self.device))
+            TorchExpertTransfer.copy_experts(
+                self.adapter, self.host_store, self.resident, loads, self.device, stream=stream
+            )
+            self.ready = stream.record_event()
+            self.slot_to_expert = order
+            self.mapping.update(order)
 
     def prepare(self, layer, topk_ids, topk_weights):
         # Loading attaches the manager and creates the map before any forward.
@@ -206,10 +265,27 @@ class LayerOffloadBinding:
                 topk_weights,
                 manager.get_comm(self, layer.moe_config, self.num_slots),
             )
+        if self.ready is not None:
+            torch.npu.current_stream(self.device).wait_event(self.ready)
+            self.ready = None
         if not manager.has_prefill:
             # Only resident selection needs routes on the CPU; prefill loads all experts.
             selected_expert_ids = set(topk_ids.detach().to(device="cpu", dtype=torch.long).reshape(-1).tolist())
+            if self.options.tiered and (
+                min(selected_expert_ids, default=0) < 0 or max(selected_expert_ids, default=0) >= self.num_experts
+            ):
+                raise ValueError("router produced out-of-range expert ID")
+            if manager.pipeline is not None:
+                weights = manager.pipeline.prepare(self, selected_expert_ids)
+                return (
+                    ExpertWeightView(layer, weights),
+                    topk_ids,
+                    topk_weights,
+                    manager.get_comm(self, layer.moe_config, self.num_experts),
+                )
             if len(selected_expert_ids) <= self.num_slots:
+                if self.options.lookahead:
+                    manager.lookahead(self, selected_expert_ids)
                 # The blocking route D2H above also fences the previous use of this host map.
                 slot_to_expert, expert_loads = self.plan_expert_loads(selected_expert_ids)
                 self.load_resident(slot_to_expert, expert_loads)
@@ -228,6 +304,8 @@ class LayerOffloadBinding:
         )
 
     def plan_expert_loads(self, selected_expert_ids: set[int]) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...]]:
+        if self.policy:
+            return self.policy.plan(self.slot_to_expert, selected_expert_ids)
         slot_to_expert = list(self.slot_to_expert)
         missing_expert_ids = sorted(selected_expert_ids - set(slot_to_expert))
         # Keep hits and replace unneeded experts in slot order.
@@ -241,6 +319,8 @@ class LayerOffloadBinding:
 
     def load_resident(self, slot_to_expert, expert_loads) -> None:
         """Update slots and their map after every weight/scale copy completes."""
+        if self.policy and not expert_loads:
+            return
         TorchExpertTransfer.copy_experts(self.adapter, self.host_store, self.resident, expert_loads, self.device)
         self.slot_to_expert = slot_to_expert
         cast(ExpertMapBuffer, self.mapping).update(slot_to_expert)
@@ -301,6 +381,9 @@ class FullExpertPool:
             )
             for _ in range(2)
         ]
+        if isinstance(first_binding.adapter, TieredExpertAdapter):
+            for weights in self.buffers:
+                first_binding.validate_layout(weights)
         self.tensors = self.buffers[0]
         if first_binding.device.type == "npu":
             self.load_stream = torch.npu.Stream(device=first_binding.device)
@@ -397,6 +480,21 @@ class ExpertOffloadManager:
         self.verify_graph_eligible = True
         self.graph_load_stream = None
         self.graph_streams = set()
+        self.reporter = None
+        self.profile_path = None
+        self.steps = 0
+        self.prefetch_stream = None
+        self.pipeline: SparsePipeline | None = None
+
+    def lookahead(self, binding, routes):
+        layers = self.full_pool.bindings
+        index = layers.index(binding)
+        depth = binding.options.lookahead
+        for previous in layers[max(0, index - depth) : index]:
+            for expert in previous.policy.last:
+                binding.policy.transitions[previous.layer_name, expert] = routes
+        for following in layers[index + 1 : index + depth + 1]:
+            following.prefetch(binding.layer_name, routes, self.prefetch_stream)
 
     @property
     def has_prefill(self):
@@ -422,6 +520,17 @@ class ExpertOffloadManager:
     def prepare_batch(self, batch_state) -> None:
         # Dummy batches have no request state and use the full expert pool.
         self.has_prefill = batch_state is None or batch_state.has_prefill
+        if self.pipeline is not None:
+            if self.has_prefill:
+                self.pipeline.drain()
+            elif self.pipeline.min_requests:
+                self.pipeline.begin_batch(len(batch_state.num_scheduled_tokens))
+        if self.reporter and not self.has_prefill:
+            self.reporter.report(self.bindings.values())
+        if self.profile_path and not self.has_prefill:
+            self.steps += 1
+            if self.steps % 128 == 0:
+                write_profile(self.profile_path, self.bindings.values())
         pool = self.dspark_expert_pool
         if pool is not None:
             # Both real and dummy forwards pass this hook before input staging.
@@ -474,7 +583,13 @@ class ExpertOffloadManager:
             self.dspark_expert_pool.prepare_capture(input_batch)
 
     def shutdown(self) -> None:
+        if self.pipeline is not None:
+            self.pipeline.drain()
         self.unsubscribe_graph_streams()
+        if self.reporter:
+            self.reporter.sock.close()
+        if self.profile_path:
+            write_profile(self.profile_path, self.bindings.values())
         self.dspark_expert_pool = None
 
     def capture_stream(self, _desc):
@@ -553,6 +668,23 @@ class ExpertOffloadManager:
         for binding in self.bindings.values():
             binding.manager = self
         self.full_pool.allocate(self.bindings.values())
+        first = next(iter(self.bindings.values()))
+        if isinstance(first.adapter, TieredExpertAdapter):
+            if first.options.lookahead or first.options.sparse_pipeline:
+                self.prefetch_stream = torch.npu.Stream(device=first.device)
+            if first.options.sparse_pipeline:
+                self.pipeline = SparsePipeline(
+                    self.full_pool, self.prefetch_stream, first.options.lookahead, first.options.prefetch_min_requests
+                )
+            if first.options.profile_path and torch.distributed.get_rank() == 0:
+                self.profile_path = first.options.profile_path
+            logger.info(
+                "Tiered expert cache: %d layers, %d/%d slots, lookahead=%d",
+                len(self.bindings),
+                first.num_slots,
+                first.num_experts,
+                first.options.lookahead,
+            )
 
     def initialize_dspark_expert_pool(self, runner: NPUModelRunner) -> None:
         """Allocate one optional pool inside the offload loading-memory window."""
@@ -609,6 +741,8 @@ def initialize_expert_offload(runner: NPUModelRunner) -> None:
     expert_offload_manager = ExpertOffloadManager()
     memory_allocated_before = torch.npu.memory_allocated(runner.device)
     expert_offload_manager.initialize(runner.model)
+    if runner.ascend_config.expert_offload_config.wait_admission and torch.distributed.get_rank() == 0:
+        expert_offload_manager.reporter = MissReporter(runner.vllm_config.instance_id)
     expert_offload_manager.initialize_dspark_expert_pool(runner)
     runner.model._expert_offload_manager = expert_offload_manager
     # The shared pool is allocated after the parent's loading profiler.

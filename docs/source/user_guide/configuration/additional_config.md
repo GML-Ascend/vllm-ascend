@@ -77,22 +77,69 @@ The following table lists additional configuration options available in vLLM Asc
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
-| `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
+| `expert_offload_config` | dict | `{}` | MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
-Single-device expert offload keeps part of the MoE expert weights in CPU memory
-and loads selected experts onto the device. It requires ModelRunner V2, compatible
-quantized expert layers, and Ascend 950 hardware. Tensor, data, pipeline, expert,
-and context parallelism are not supported by this offload path.
+Expert offload keeps prepared routed experts in pinned CPU memory. The default
+enabled mode targets one Ascend 950 with MXFP. On A3, opt into the tiered
+backend for dynamic W8A8 or unquantized BF16. With TP each worker caches
+its own matrix shards for the complete logical expert domain. Both backends
+require Model Runner V2. EP, DP, PP, context and sequence parallelism are
+unsupported. Disable fused MC2 and LoRA. A3 supports ordinary routing or the
+checkpoint-native GLM-5.3-Flash MTP head with eager target and draft
+execution and fixed verification.
+
+For example, for an A3 worker with 256 experts, use
+`--enforce-eager --additional-config '{"expert_offload_config":{"enabled":true,"tiered":true,"num_device_experts":160,"first_layer":0,"end_layer":12,"lookahead":2}}'`.
+Budget pinned RAM for the **entire** routed bank of each selected layer
+across TP ranks plus allocator rounding and loading buffers. Two full layers
+share HBM workspace for prefill or oversized route sets. Use more than two
+offloaded layers to amortize that workspace. A3 graphs inherit the callback
+and descriptor limits of expert offload. Eager mode is required for lookahead.
+Lookahead uses observed cross-layer route transitions. Misses always load
+the requested expert. A prior affects residency only.
+
+For A3 eager decode, set `sparse_pipeline` to `true` with `tiered` and
+`eviction_policy="heat"`. The same two workspaces hold selected rows in
+logical expert order, even if demand exceeds the slot count. A side stream
+assembles misses from pinned host storage and hits from resident slots.
+The compute stream waits for this assembly before either grouped GEMM.
+Promotions run after assembly and never install unverified predictions.
+Prefill still loads full layers. Use `lookahead=0` for demand-only staging.
+With the sparse pipeline, 1 or 2 limits next-layer predictions to that
+many cold experts on narrow batches or 16 times that many on overflow.
+Choose according to measured route reuse. Extra traffic from unused
+predictions can reduce throughput.
+
+Use `prefetch_min_requests=16` with `sparse_pipeline=true` and `lookahead=2`
+to start in demand-only mode, enable prediction at 16 live requests and
+disable it at 8 or fewer. Between those widths the previous mode persists.
+MTP verification rows and padding do not increase the request count. Mode
+changes fence the copy stream and discard prediction history but keep hot
+resident slots. The default threshold of zero retains the fixed budget.
+
+For repeatability on A3 with BF16 TP reductions, set
+`HCCL_DETERMINISTIC=strict` before starting all ranks. Verify the setting
+on the target CANN build with identical batch shapes and fixed inputs.
+A deterministic reduction alone does not guarantee batch invariance.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `enabled` | bool | `false` | Enable expert-weight offload. |
 | `num_device_experts` | int or null | `null` | Required when enabled. Resident expert slots per layer; must satisfy `top_k <= num_device_experts < num_experts`. |
+| `tiered` | bool | `false` | Enable the A3 TP cache and dual-timescale eviction. Requires `enabled`. |
+| `eviction_policy` | str | `heat` | A3 replacement strategy. Select `slot_order` for the original replacement order with lookahead, prior, profile and WAIT disabled. |
+| `first_layer` / `end_layer` | int / int or null | `0` / `null` | Half-open decoder index range. Null extends to the final layer. |
+| `prefetch_min_requests` | int | `0` | Set a positive live decode request threshold for adaptive prefetch. Requires sparse mode with positive lookahead. |
+| `sparse_pipeline` | bool | `false` | A3 eager sparse assembly and next-layer prediction using the existing double buffer. Requires tiered heat eviction. |
+| `lookahead` | int | `0` | Eager prediction depth 0, 1 or 2, or prediction budget in sparse mode. Speculative transfers on a side stream are fenced before use. |
+| `profile_path` | str or null | `null` | Rank zero writes per-layer decode counts and co-activation JSON every 128 decode steps and at shutdown. Use a dedicated writable file. Profiling adds overhead. |
+| `prior_path` | str or null | `null` | Seed resident slots from a compatible routing profile. |
+| `wait_admission` | bool | `false` | A3 only. Hold new admissions for at most seven consecutive steps at 90% KV usage or 25% recent unique-expert misses. Existing work continues. Requires the default scheduler. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
 

@@ -22,6 +22,17 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
     requires_device_loading: bool = False
 
     def __init__(self, native_method, moe_config, expert_offload_config: ExpertOffloadConfig) -> None:
+        if expert_offload_config.tiered:
+            # Lazy imports avoid a cycle through the expert container.
+            from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
+            from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
+
+            scheme = getattr(native_method, "quant_method", native_method)
+            if not isinstance(scheme, (AscendUnquantizedFusedMoEMethod, AscendW8A8DynamicFusedMoEMethod)):
+                raise ValueError("A3 tiered cache supports BF16 and W8A8 dynamic routed experts only")
+            super().__init__(scheme, moe_config)
+            self.expert_offload_config = expert_offload_config
+            return
         if not isinstance(native_method, AscendFusedMoEMethod):
             raise ValueError(
                 "selected quantization method does not support expert offload; "
