@@ -1,0 +1,9 @@
+pr: 6
+entries:
+  - category: performance
+    text: >-
+      Added optional AscendC KDA and TP graph replay for GLM-5.3-Flash
+      MTP3 decoding on A3. Build the extension and enable
+      `ascend_fusion_config.enable_omok_kda` to use it. Single-request
+      4K input throughput rose from 19.82 to 24.37 output tokens/s
+      with TP4. The default is off.

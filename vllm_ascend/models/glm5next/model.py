@@ -94,6 +94,7 @@ from .multimodal import (
     Glm5NextProcessingInfo,
     Glm5NextVisionTransformer,
 )
+from .omok import OmokArena, OmokKda
 from .ops.mhc_ops import hc_contract, hc_expand
 
 # Trained GLM-5.3-Flash values formerly supplied by vLLM's vendored config.
@@ -298,6 +299,8 @@ class Glm5NextMoE(nn.Module):
 
 
 class Glm5NextDecoderLayer(nn.Module):
+    _omok: OmokKda | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -385,6 +388,29 @@ class Glm5NextDecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         # Cached for the hot forward path (isinstance per layer per step).
         self._mlp_is_moe = isinstance(self.mlp, Glm5NextMoE)
+        self._omok = None
+        if (
+            is_kda_layer
+            and not self.is_mtp_layer
+            and self.mhc
+            and not self.is_sequence_parallel
+            and get_ascend_config().ascend_fusion_config.enable_omok_kda
+            and get_current_hardware_profile().supports(HardwareCapability.MEGA_RECURRENT_KDA)
+            and vllm_config.model_config.enforce_eager
+            and self.self_attn.pcp_size == 1
+            and not self.self_attn.use_recoverssm
+            and not self.self_attn._conv_state_dim_first
+            and self.self_attn.projection_tp is None
+            and self.self_attn.tp_size == 4
+            and self.self_attn.kda_lower_bound is not None
+            and -5 <= self.self_attn.kda_lower_bound < 0
+            and self.self_attn.num_spec == 3
+            and self.self_attn.local_num_heads == 16
+            and self.self_attn.head_dim == 128
+            and self.hidden_size == 4096
+        ):
+            self._omok = OmokKda()
+
         # In SP, the attention output projection leaves a partial sum; the
         # decoder-layer reduce_scatter after attention completes it (DSv4 pattern).
         if self.is_sequence_parallel:
@@ -466,10 +492,48 @@ class Glm5NextDecoderLayer(nn.Module):
             hidden_states = residual + hidden_states
             return hidden_states, residual, None, None
 
+        # Capture just the static attention portion. Expert selection and
+        # residency updates must see the current batch on every invocation.
+        packed = self._omok(self, hidden_states, residual, post, comb) if self._omok is not None else None
+        if packed is not None:
+            residual, post, comb, x = packed
+        else:
+            residual, post, comb, x = self._mhc_before_attention(hidden_states, residual, post, comb)
+            # Attention needs the full token sequence; mHC above ran on the SP
+            # shard. Gather for attention, scatter back afterward (DSv4 pattern).
+            if self.is_sequence_parallel:
+                x = sp_all_gather(x)[: positions.shape[0]]
+
+            x = self.self_attn(
+                hidden_states=x,
+                positions=positions,
+            )
+
+            if self.is_sequence_parallel:
+                x = sp_reduce_scatter(pad_sequence_parallel_tokens(x))
+
+            residual, post, comb, x = self._mhc_after_attention(x, residual, post, comb)
+
+        # Fully Connected
+        if self._mlp_is_moe:
+            x = self.mlp(x, already_sequence_parallel=self.is_sequence_parallel)
+        else:
+            x = self.mlp(x)
+
+        # mHC end. The last mHC layer materializes its final hc_post (nothing
+        # to fuse with) then contracts; every other layer defers its hc_post to
+        # the next layer's pre, returning the state.
+        if self.layer_idx == self.num_hidden_layers - 1:
+            x = self.hc_post(x, residual, post, comb)
+            x = hc_contract(x, self.n)
+            return x, None, None, None
+
+        return x, residual, post, comb
+
+    def _mhc_before_attention(self, x, residual, post, comb):
         # mHC start. `post`/`comb` carry the previous layer's deferred
         # hc_post inputs (its ffn-pre outputs); apply the existing HcPost and
         # HcPre kernels before attention. Layer 0 has no incoming state.
-        x = hidden_states
         if post is None:
             if self.layer_idx == 0:
                 x = hc_expand(x, self.n)
@@ -495,21 +559,11 @@ class Glm5NextDecoderLayer(nn.Module):
                 norm_eps=self.input_layernorm.variance_epsilon,
             )
 
-        # Attention needs the full token sequence; mHC above ran on the SP
-        # shard. Gather for attention, scatter back afterward (DSv4 pattern).
-        if self.is_sequence_parallel:
-            x = sp_all_gather(x)[: positions.shape[0]]
+        return residual, post, comb, x
 
-        x = self.self_attn(
-            hidden_states=x,
-            positions=positions,
-        )
-
-        if self.is_sequence_parallel:
-            x = sp_reduce_scatter(pad_sequence_parallel_tokens(x))
-
+    def _mhc_after_attention(self, x, residual, post, comb):
         # Apply post-attention mixing, pre-FFN mixing, then input RMSNorm.
-        residual, post, comb, x = self.hc_post_pre(
+        return self.hc_post_pre(
             x,
             residual,
             post,
@@ -520,22 +574,6 @@ class Glm5NextDecoderLayer(nn.Module):
             norm_weight=self.post_attention_layernorm.weight.data,
             norm_eps=self.post_attention_layernorm.variance_epsilon,
         )
-
-        # Fully Connected
-        if self._mlp_is_moe:
-            x = self.mlp(x, already_sequence_parallel=self.is_sequence_parallel)
-        else:
-            x = self.mlp(x)
-
-        # mHC end. The last mHC layer materializes its final hc_post (nothing
-        # to fuse with) then contracts; every other layer defers its hc_post to
-        # the next layer's pre, returning the state.
-        if self.layer_idx == self.num_hidden_layers - 1:
-            x = self.hc_post(x, residual, post, comb)
-            x = hc_contract(x, self.n)
-            return x, None, None, None
-
-        return x, residual, post, comb
 
     def hc_pre(
         self,
@@ -600,6 +638,7 @@ class Glm5NextDecoderLayer(nn.Module):
 
 @support_torch_compile
 class Glm5NextModel(nn.Module, EagleModelMixin):
+    _omok_prefix: OmokKda | None = None
     supports_aux_hidden_states_over_pp = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -661,6 +700,27 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         # The active slice is fixed after construction; cache it so forward
         # doesn't rebuild the slice (a fresh list) every step.
         self._active_layers = self.layers[self.start_layer : self.end_layer]
+        # The attention and HC workspaces are dead at the next decoder layer.
+        # A separate pool per layer would retain hundreds of MiB for each graph.
+        arena = None
+        for layer in self._active_layers:
+            if getattr(layer, "_omok", None) is not None:
+                if arena is None:
+                    arena = OmokArena()
+                layer._omok.arena = arena
+        # The first three GLM Flash blocks use KDA and dense FFNs. Keep
+        # expert dispatch and any pipeline/connector boundary outside.
+        if (
+            arena is not None
+            and self.start_layer == 0
+            and self.end_layer > 3
+            and vllm_config.kv_transfer_config is None
+        ):
+            prefix = tuple(self._active_layers)[:3]
+            if all(block._omok is not None and not block._mlp_is_moe for block in prefix):
+                self._omok_prefix = OmokKda(prefix)
+                self._omok_prefix.arena = arena
+                self._after_dense = tuple(self._active_layers)[3:]
         self._expert_placements: dict[int, ExpertPlacement] = {}
 
         if get_pp_group().is_last_rank:
@@ -780,7 +840,13 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
         # EagleModelMixin assigns a boundary snapshot to the preceding stage.
         # Complete the deferred mHC state before gathering token shards.
-        for layer_idx, layer in enumerate(self._active_layers, start=self.start_layer):
+        layers, start = self._active_layers, self.start_layer
+        if self._omok_prefix is not None and not any(i in self.aux_hidden_state_layers for i in (1, 2, 3)):
+            packed = self._omok_prefix(layers[0], hidden_states, residual, post, comb)
+            if packed is not None:
+                residual, post, comb, hidden_states = packed
+                layers, start = self._after_dense, 3
+        for layer_idx, layer in enumerate(layers, start=start):
             hidden_states, residual, post, comb = layer(positions, hidden_states, residual, post, comb)
             if layer_idx + 1 in self.aux_hidden_state_layers:
                 aux_hidden_state = self._aux_hidden_state(hidden_states, residual, post, comb)

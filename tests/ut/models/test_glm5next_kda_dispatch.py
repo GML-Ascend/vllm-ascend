@@ -120,6 +120,7 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     layer.projection_tp = None
     layer.is_pcp_decode_sharded = decode_sharded and pcp_size > 1
     layer.local_projection_size = 2
+    layer._use_mega_kda = False
     layer.local_num_heads = 1
     layer.head_dim = 2
 
@@ -221,6 +222,7 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     torch.nn.Module.__init__(layer)
     layer.prefix = "layer"
     layer.is_pcp_decode_sharded = True
+    layer._use_mega_kda = False
     layer.pcp_size, layer.pcp_rank = 2, rank
     layer.projection_tp = None
     layer.local_projection_size, layer.local_num_heads, layer.head_dim = 2, 1, 2
@@ -651,3 +653,58 @@ def test_plain_decode_writes_padded_destination_directly(monkeypatch, empty):
     assert calls == [True]
     torch.testing.assert_close(target[0, :3, 0], qkv[:3, :128] * 2)
     assert torch.count_nonzero(target[:, 3:]) == 0
+
+
+@pytest.mark.parametrize(
+    "case", ["pure", "single", "mixed", "prefill", "padded", "many", "mtp1", "fp32", "ds", "plain"]
+)
+def test_mega_kda_eligibility_and_cache_hooks(monkeypatch, case):
+    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.local_projection_size = 2048
+    layer.local_num_heads, layer.head_dim = 16, 128
+    layer.prefix = "kda"
+    layer.kda_lower_bound = -5.0
+    with torch.device("meta"):
+
+        def bf(*size):
+            return torch.empty(size, dtype=torch.bfloat16)
+
+        n = {"many": 17, "single": 1}.get(case, 2)
+        metadata = SimpleNamespace(
+            num_spec_decodes=n,
+            num_actual_tokens=3 if case == "padded" else 4,
+            num_decodes=int(case == "plain"),
+            num_prefills=int(case == "prefill"),
+            non_spec_token_indx=torch.empty(1) if case == "mixed" else None,
+            spec_query_start_loc=torch.empty(n + 1, dtype=torch.int32),
+            spec_state_indices_tensor=torch.empty(n, 2 if case == "mtp1" else 4, dtype=torch.int32),
+            num_accepted_tokens=torch.empty(n, dtype=torch.int32),
+        )
+        layer.A_log, layer.dt_bias = torch.empty(16), torch.empty(2048)
+        layer.o_norm = SimpleNamespace(bias=None, eps=1e-6, weight=bf(128))
+        layer._merged_conv_weight = bf(4, 6144)
+        conv = bf(90, 6144, 6).transpose(-1, -2) if case == "ds" else bf(90, 6, 6144)
+        state = bf(90, 16, 128, 128)
+        layer.kv_cache = (conv, state.float() if case == "fp32" else state)
+        calls = []
+        monkeypatch.setattr(
+            model_kda, "wait_for_kv_layer_from_connector", lambda prefix: calls.append(("wait", prefix))
+        )
+        monkeypatch.setattr(
+            model_kda, "maybe_save_kv_layer_to_connector", lambda prefix, _: calls.append(("save", prefix))
+        )
+        output = bf(4, 16, 128)
+
+        def run(*args):
+            calls.append(("kernel", args[2] is conv and args[3] is state))
+            return output
+
+        monkeypatch.setattr(model_kda, "mega_recurrent_kda", run)
+        result = layer._try_mega_kda(metadata, bf(4, 6144), bf(1, 4, 16, 128), bf(1, 4, 16), bf(4, 16, 128))
+    if case == "pure":
+        assert result is output
+        assert calls == [("wait", "kda"), ("kernel", True), ("save", "kda")]
+    else:
+        assert result is None
+        assert not calls

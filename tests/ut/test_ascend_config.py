@@ -619,6 +619,8 @@ class TestAscendConfig(TestBase):
 
         ascend_fusion_config = ascend_config.ascend_fusion_config
         self.assertTrue(ascend_fusion_config.fusion_ops_gmmswigluquant)
+        self.assertFalse(ascend_fusion_config.enable_mega_recurrent_kda)
+        self.assertFalse(ascend_fusion_config.enable_omok_kda)
         self.assertFalse(ascend_config.rl_config.enabled)
         self.assertEqual(ascend_config.fp8_mode, "mxfp8")
 
@@ -722,6 +724,8 @@ class TestAscendConfig(TestBase):
             },
             "ascend_fusion_config": {
                 "fusion_ops_gmmswigluquant": False,
+                "enable_mega_recurrent_kda": True,
+                "enable_omok_kda": True,
             },
             "multistream_overlap_shared_expert": True,
             "enable_force_eplb": True,
@@ -750,6 +754,8 @@ class TestAscendConfig(TestBase):
 
         ascend_fusion_config = ascend_config.ascend_fusion_config
         self.assertFalse(ascend_fusion_config.fusion_ops_gmmswigluquant)
+        self.assertTrue(ascend_fusion_config.enable_mega_recurrent_kda)
+        self.assertTrue(ascend_fusion_config.enable_omok_kda)
         self.assertTrue(ascend_config.xlite_graph_config.full_mode)
         self.assertEqual(ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size, 0)
 
