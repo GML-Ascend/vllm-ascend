@@ -1,0 +1,18 @@
+pr: 4
+entries:
+  - category: feature
+    text: >-
+      Added opt-in routed expert caching and adaptive prefetch for tensor-parallel
+      inference on Ascend A3. In eager mode, enable `tiered` and `sparse_pipeline`
+      under `expert_offload_config` and set a positive `lookahead` and
+      `prefetch_min_requests` to limit prediction to wider decode batches.
+    hardware: [A3]
+  - category: bugfix
+    text: >-
+      Fixed a vLLM 0.34 issue that could cause concurrent GLM requests to
+      overwrite each other's KPool tail state during chunked prefill and
+      speculative decoding.
+  - category: bugfix
+    text: >-
+      Fixed incorrect final tokens in GLM-5.3-Flash when the model length
+      limit shortens a speculative decoding step after a longer MTP step.

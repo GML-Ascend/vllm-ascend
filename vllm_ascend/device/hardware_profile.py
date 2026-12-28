@@ -74,6 +74,7 @@ class HardwareCapability(Enum):
     CANN_MEGAMOE = auto()
     # Per-layer static placement for the GLM-5.3-Flash W8A8 stack.
     STATIC_EXPERT_PLACEMENT = auto()
+    TP_EXPERT_CACHE = auto()
     # Allow A5 MegaMoe's MXFP-only path and its A5-specific calling conventions.
     CANN_MEGAMOE_MXFP = auto()
     # Fuse the shared expert into the MegaMoe operator (enable_fused_mc2=3).
@@ -197,6 +198,8 @@ class HardwareCapability(Enum):
     RMS_NORM_CAST = auto()
     # Fused RMSNorm and dynamic per-token INT8 quantization on A3.
     RMS_NORM_DYNAMIC_QUANT = auto()
+    # Single-launch, four-slot BF16 KDA verification on vector cores.
+    MEGA_RECURRENT_KDA = auto()
     # Import and register the compiled vLLM-Ascend custom-op library at runtime.
     # This is independent of whether custom ops are enabled by default.
     RUNTIME_CUSTOM_OPS = auto()
@@ -414,6 +417,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+    HardwareCapability.MEGA_RECURRENT_KDA,
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
@@ -426,6 +430,7 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.MM_REDUCE_SCATTER_BF16,
     HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
     HardwareCapability.STATIC_EXPERT_PLACEMENT,
+    HardwareCapability.TP_EXPERT_CACHE,
     HardwareCapability.RMS_NORM_CAST,
 }
 _DEFAULT_WORKER_CLS = "vllm_ascend.worker.worker.NPUWorker"

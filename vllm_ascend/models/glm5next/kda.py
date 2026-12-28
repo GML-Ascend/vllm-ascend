@@ -36,13 +36,23 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
+from vllm_ascend.ops.triton.kda.mega_recurrent_kda import mega_recurrent_kda
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+
+# Keep single-request decoding on the original path. Even small changes
+# in BF16 rounding can reduce draft acceptance enough to offset fusion.
+_MEGA_MIN_SEQS = 2
+# Beyond 16 rows the extra waves of full-head work reduce the margin over
+# the native kernels. Restrict dispatch to the measured low-latency regime.
+_MEGA_MAX_SEQS = 16
+_MEGA_MTP_WIDTH = 4
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
@@ -116,8 +126,19 @@ class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMeta
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
 
-    def build(self, *args, **kwargs):
-        return self._attach_pcp_permutation(super().build(*args, **kwargs))
+    def build(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
+        metadata = super().build(common_prefix_len, common_attn_metadata, *args, **kwargs)
+        spec = getattr(metadata, "spec_decode_metadata", None)
+        if spec is not None and metadata.num_spec_decode_tokens < metadata.num_spec_decodes * (self.num_spec + 1):
+            # Host lengths are already available. Exclude prefill and graph padding
+            # before numbering the compact speculative rows shared by all layers.
+            count = metadata.gdn_num_reqs
+            lengths = common_attn_metadata.query_start_loc_cpu[: count + 1].diff()
+            if count != metadata.num_spec_decodes:
+                lengths = lengths[self.spec_sequence_masks_cpu[:count]]
+            short = ((lengths > 0) & (lengths <= self.num_spec)).nonzero(as_tuple=True)[0]
+            spec.kda_short_rows = short.to(metadata.num_accepted_tokens.device, non_blocking=True)
+        return self._attach_pcp_permutation(metadata)
 
 
 class Glm5NextGDNHostMetadataBackend(AscendGDNHostMetadataBackend):
@@ -543,6 +564,17 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Process-global conv-state layout, resolved once here instead of on
         # every _forward_core call (it reads an env-derived flag each time).
         self._conv_state_dim_first = is_conv_state_dim_first()
+        self._use_mega_kda = (
+            get_ascend_config().ascend_fusion_config.enable_mega_recurrent_kda
+            and get_current_hardware_profile().supports(HardwareCapability.MEGA_RECURRENT_KDA)
+            and vllm_config.model_config.enforce_eager
+            and not self._conv_state_dim_first
+            and not self.use_recoverssm
+            and self.pcp_size == 1
+            and self.local_num_heads == 16
+            and self.head_dim == 128
+            and self.kda_lower_bound is not None
+        )
         # Piecewise graph capture needs a graph-owned output address for the
         # eager KDA op between captured segments. Other modes can return the
         # op's own output and skip a hidden_size-wide copy per layer.
@@ -649,6 +681,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
             g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
 
+            if self._use_mega_kda and output_buffer is None and pcp_context is None:
+                fused = self._try_mega_kda(attn_metadata, qkv, g1, beta, g2)
+                if fused is not None:
+                    return self.o_proj(fused.view(num_tokens, -1))[0]
+
             core_attn_out = torch.empty(
                 (1, num_tokens, self.local_num_heads, self.head_dim),
                 dtype=hidden_states.dtype,
@@ -696,6 +733,77 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             return output
         output_buffer.copy_(output)
         return None
+
+    def _try_mega_kda(
+        self,
+        metadata: GDNAttentionMetadata | None,
+        qkv: torch.Tensor,
+        gate: torch.Tensor,
+        beta: torch.Tensor,
+        out_gate: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Handle pure MTP3 verification without materializing QKV or the pre-norm output."""
+        if (
+            metadata is None
+            or metadata.num_prefills
+            or metadata.num_decodes
+            or not _MEGA_MIN_SEQS <= metadata.num_spec_decodes <= _MEGA_MAX_SEQS
+            or metadata.num_actual_tokens != qkv.shape[0]
+            or (metadata.non_spec_token_indx is not None and metadata.non_spec_token_indx.numel())
+        ):
+            return None
+        n = metadata.num_spec_decodes
+        starts = metadata.spec_query_start_loc
+        indices = metadata.spec_state_indices_tensor
+        accepted = metadata.num_accepted_tokens
+        conv, state = self.kv_cache
+        weight = self._merged_conv_weight
+        width = 3 * self.local_projection_size
+        if (
+            starts is None
+            or starts.numel() < n + 1
+            or not starts.is_contiguous()
+            or indices is None
+            or indices.shape != (n, _MEGA_MTP_WIDTH)
+            or indices.stride(-1) != 1
+            or accepted is None
+            or accepted.numel() < n
+            or not accepted.is_contiguous()
+            or weight is None
+            or weight.shape != (4, width)
+            or not weight.is_contiguous()
+            or conv.shape[1:] != (6, width)
+            or conv.stride(-1) != 1
+            or state.shape[1:] != (self.local_num_heads, self.head_dim, self.head_dim)
+            or state.stride()[1:] != (self.head_dim**2, self.head_dim, 1)
+            or qkv.dtype != torch.bfloat16
+            or conv.dtype != qkv.dtype
+            or state.dtype != qkv.dtype
+            or not gate.is_contiguous()
+            or not out_gate.is_contiguous()
+            or self.o_norm.bias is not None
+        ):
+            return None
+        wait_for_kv_layer_from_connector(self.prefix)
+        out = mega_recurrent_kda(
+            qkv,
+            weight,
+            conv,
+            state,
+            gate,
+            beta,
+            self.A_log,
+            self.dt_bias,
+            out_gate,
+            self.o_norm.weight,
+            starts[: n + 1],
+            indices,
+            accepted,
+            self.kda_lower_bound,
+            self.o_norm.eps,
+        )
+        maybe_save_kv_layer_to_connector(self.prefix, [])
+        return out
 
     def _forward_core(
         self,
@@ -874,6 +982,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     self.dt_bias,
                     lower_bound,
                     num_accepted_tokens,
+                    short_rows=getattr(attn_metadata_narrowed.spec_decode_metadata, "kda_short_rows", None),
                 )
             zero_copy_spec_out: torch.Tensor | None = None
             if (

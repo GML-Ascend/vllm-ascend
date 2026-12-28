@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -36,7 +36,26 @@ def validate_expert_offload_config(
         raise ValueError("DSpark expert-pool routing requires enabled expert offload")
     if not expert_offload_config.enabled:
         return
-    if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
+    profile = get_current_hardware_profile()
+    if expert_offload_config.tiered:
+        if not profile.supports(HardwareCapability.TP_EXPERT_CACHE):
+            raise ValueError("tiered expert cache requires A3")
+        spec = vllm_config.speculative_config
+        if pool_enabled or (
+            spec is not None
+            and (
+                not vllm_config.model_config.enforce_eager
+                or getattr(spec, "method", None) not in ("mtp", "deepseek_mtp")
+                or getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
+                != "glm5_next_text"
+            )
+        ):
+            raise ValueError("tiered cache supports only eager GLM native MTP or ordinary routing")
+        if expert_offload_config.sparse_pipeline and not vllm_config.model_config.enforce_eager:
+            raise ValueError("sparse_pipeline requires eager execution")
+        if expert_offload_config.lookahead and not vllm_config.model_config.enforce_eager:
+            raise ValueError("cross-layer lookahead requires eager execution")
+    elif profile.device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
         raise ValueError("expert offload currently requires Ascend 950 (A5) hardware")
     if not vllm_config.model_config.enforce_eager:
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
@@ -62,6 +81,9 @@ def validate_expert_offload_config(
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
     ):
+        if name == "tensor_parallel_size" and expert_offload_config.tiered:
+            # TP shards the matrices, not the expert IDs. Every rank owns the full router domain.
+            continue
         if getattr(parallel_config, name) != 1:
             raise ValueError(f"expert offload uses worker-local expert ownership and requires {name}=1")
     conflicts = {
@@ -94,7 +116,8 @@ def validate_expert_offload_config(
         # selects GLM's own MTP head from the checkpoint configuration.
         is_glm_mtp = (
             speculative_method in ("mtp", "deepseek_mtp")
-            and getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "glm5_next_text"
+            and getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
+            == "glm5_next_text"
             and getattr(draft_hf_config, "model_type", None) == "glm5_next_mtp"
             and getattr(draft_hf_config, "architectures", None) == ["Glm5NextMTPModel"]
         )

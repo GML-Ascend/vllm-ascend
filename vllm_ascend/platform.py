@@ -1844,6 +1844,14 @@ def _setup_worker_and_scheduler(
                 "vllm_ascend.core.batch_job_aware_scheduler.BatchJobAwareScheduler"
             )
 
+    if getattr(getattr(ascend_config, "expert_offload_config", None), "wait_admission", False) is True:
+        sched = vllm_config.scheduler_config
+        cls = "TieredAsyncScheduler" if sched.async_scheduling else "TieredScheduler"
+        target = f"vllm_ascend.core.tiered_scheduler.{cls}"
+        if sched.scheduler_cls not in (None, target) or scheduler_config.recompute_scheduler_enable:
+            raise ValueError("tiered WAIT admission cannot replace a specialized scheduler")
+        sched.scheduler_cls = target
+
     _downgrade_swa_bounded_replay(vllm_config, ascend_config)
 
 

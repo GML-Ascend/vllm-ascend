@@ -171,7 +171,7 @@ class AscendCompilationConfig:
 
 @config
 class AscendFusionConfig:
-    """Configuration for controlling whether to use a fused operator gmmswigluquant.
+    """Configuration for controlling fused operators.
 
     Migrated to ``@config`` (pydantic dataclass): bool field gets lax coercion
     (``"false"``→False) and unknown keys are forbidden (``extra="forbid"``),
@@ -179,6 +179,8 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
+    enable_mega_recurrent_kda: bool = False
+    enable_omok_kda: bool = False
 
 
 @config(config=ConfigDict(frozen=True))
@@ -490,10 +492,21 @@ class SharedEngramConfig:
 
 @config(config=ConfigDict(frozen=True))
 class ExpertOffloadConfig:
-    """Single-worker expert offload with optional lossy DSpark routing."""
+    """Worker-local expert offload with optional lossy DSpark routing."""
 
     enabled: bool = False
     num_device_experts: int | None = Field(default=None, gt=0)
+    tiered: bool = False
+    eviction_policy: Literal["heat", "slot_order"] = "heat"
+    wait_admission: bool = False
+    first_layer: int = Field(default=0, ge=0)
+    end_layer: int | None = Field(default=None, gt=0)
+    lookahead: int = Field(default=0, ge=0, le=2)
+    sparse_pipeline: bool = False
+    native_sparse_copy: bool = False
+    prefetch_min_requests: int = Field(default=0, ge=0)
+    prior_path: str | None = None
+    profile_path: str | None = None
     # Both parameters must be set to opt in; None preserves native routing.
     # Protected positions include the anchor; suffix experts may be zero.
     protected_positions: int | None = None
@@ -501,6 +514,29 @@ class ExpertOffloadConfig:
 
     @model_validator(mode="after")
     def _validate_capacity(self):
+        if self.end_layer is not None and self.end_layer <= self.first_layer:
+            raise ValueError("expert cache layer range must be non-empty")
+        if self.native_sparse_copy and not self.sparse_pipeline:
+            raise ValueError("native_sparse_copy requires sparse_pipeline")
+        if self.prefetch_min_requests and not (self.sparse_pipeline and self.lookahead):
+            raise ValueError("prefetch_min_requests requires sparse_pipeline with positive lookahead")
+        if self.sparse_pipeline and (not self.tiered or self.eviction_policy != "heat"):
+            raise ValueError("sparse_pipeline requires tiered heat eviction")
+        if self.eviction_policy == "slot_order" and (
+            not self.tiered or self.lookahead or self.profile_path or self.prior_path or self.wait_admission
+        ):
+            raise ValueError("slot_order requires tiered cache without lookahead, profiling, prior or WAIT")
+        if self.tiered and not self.enabled:
+            raise ValueError("tiered expert cache requires enabled expert offload")
+        if not self.tiered and (
+            self.first_layer
+            or self.end_layer
+            or self.lookahead
+            or self.prior_path
+            or self.profile_path
+            or self.wait_admission
+        ):
+            raise ValueError("layer selection, lookahead and routing profiles require tiered expert cache")
         if self.enabled and self.num_device_experts is None:
             raise ValueError("expert_offload_config.num_device_experts is required when enabled")
         return self
