@@ -55,3 +55,18 @@ def test_encoder_only_zero_cache_groups_initialize_and_compute(monkeypatch) -> N
     assert block_tables.num_kv_cache_groups == 0
     assert block_tables._block_table_window_size == 1
     assert slot_mappings.shape == (0, 1)
+
+
+def test_legacy_sliding_window_mask_preserves_kpool_ring() -> None:
+    """A fixed ring must keep column zero even at position 32256."""
+    from vllm.v1.kv_cache_interface import SlidingWindowSpec
+
+    from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
+    from vllm_ascend.patch.worker.patch_model_runner import _legacy_sliding_window_reach
+
+    layout = dict(block_size=4, sliding_window=4, num_kv_heads=1, head_size=128, dtype=torch.float32)
+    tail = AscendIndexerKPoolTailSpec(**layout, ring_capacity=7, compress_ratio=4)
+    assert _legacy_sliding_window_reach(tail) == 0
+    window = SlidingWindowSpec(**layout, extra_retained_tokens=3)
+    assert _legacy_sliding_window_reach(window) == window.num_retained_tokens == 6
+    assert _legacy_sliding_window_reach(object()) == 0
