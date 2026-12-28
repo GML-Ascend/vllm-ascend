@@ -1,0 +1,10 @@
+pr: 5
+entries:
+  - category: performance
+    text: >-
+      Added opt-in recurrent KDA fusion for GLM-5.3-Flash eager MTP3 verification
+      on A3 with 2 to 16 requests and BF16 state caches. In a four-request TP4
+      test at 256K input, mean time per output token fell from 169.14 to
+      154.21 ms. Enable it with `ascend_fusion_config.enable_mega_recurrent_kda`
+      in `--additional-config`. The default is off because rounding can change
+      greedy outputs and draft acceptance.
