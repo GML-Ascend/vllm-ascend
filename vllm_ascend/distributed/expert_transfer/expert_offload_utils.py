@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
+import regex as re
 import torch
 
 if TYPE_CHECKING:
@@ -66,7 +67,7 @@ class ExpertWeightView:
 
 
 @contextmanager
-def expert_offload_weights(layer, ascend_config):
+def expert_offload_weights(layer, ascend_config, layer_name=None):
     """Keep native expert creation on CPU, then attach target-only offload."""
     expert_offload_config = getattr(ascend_config, "expert_offload_config", None)
     if expert_offload_config is None or not expert_offload_config.enabled:
@@ -79,13 +80,28 @@ def expert_offload_weights(layer, ascend_config):
         yield
         return
 
+    if expert_offload_config.tiered:
+        match = re.search(r"(?:^|\.)layers\.(\d+)\.", layer_name or "")
+        if not match:
+            raise ValueError(f"Missing decoder index in expert layer name {layer_name!r}")
+        index = int(match.group(1))
+        end = expert_offload_config.end_layer
+        if index < expert_offload_config.first_layer or (end is not None and index >= end):
+            yield
+            return
+
     with torch.device("cpu"):
         yield
 
     from .expert_offload_manager import LayerOffloadBinding
     from .expert_offload_method import ExpertOffloadMoEMethod
 
-    layer.quant_method = ExpertOffloadMoEMethod(layer.quant_method, layer.moe_config, expert_offload_config)
+    wrapped = ExpertOffloadMoEMethod(layer.quant_method, layer.moe_config, expert_offload_config)
+    # The unquantized method inherits CustomOp and occupies an nn.Module
+    # child slot. The plain wrapper retains it as its underlying scheme.
+    if isinstance(layer.quant_method, torch.nn.Module):
+        del layer.quant_method
+    layer.quant_method = wrapped
     layer._expert_offload_binding = LayerOffloadBinding(layer, layer.quant_method.quant_method, expert_offload_config)
 
 

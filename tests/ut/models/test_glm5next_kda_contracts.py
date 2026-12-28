@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+import vllm_ascend.models.glm5next.kda as model_kda
 import vllm_ascend.models.glm5next.ops.kda as kda
 import vllm_ascend.ops.kda as kda_ops
 
@@ -128,3 +129,82 @@ def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_d
         torch.testing.assert_close(state[1], saved[1])
     else:
         assert (state[1] == 17).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("length,previous", [(1, 4), (2, 4), (3, 4), (2, 1), (2, 2)])
+def test_short_verification_preserves_previous_state_and_following_rows(monkeypatch, dtype, length, previous):
+    # The clipped row is in the middle. Early return would also skip the last request.
+    starts = torch.tensor([0, 4, 4 + length, 8 + length], dtype=torch.int32)
+    slots = torch.tensor([[1, 2, 3, 4], [8, 6, 7, 5], [9, 10, 11, 12], [0] * 4], dtype=torch.int32)
+    accepted = torch.tensor([3, previous, 4, 1], dtype=torch.int32)
+    storage = torch.arange(13 * 4, dtype=dtype).reshape(13, 4)
+    state = storage[:, :2].view(13, 1, 1, 2)
+    before = storage.clone()
+    expected = before.clone()
+    q = torch.ones(1, 8 + length, 1, 2, dtype=dtype)
+
+    def recurrent(q, k, v, gate, beta, cache, offsets, table, *args, num_accepted_tokens, **kwargs):
+        assert cache is state and offsets is starts
+        assert num_accepted_tokens.tolist() == [3, 1, 4]
+        result = torch.empty_like(q)
+        for row, (start, end) in enumerate(zip(offsets[:-1], offsets[1:])):
+            initial = cache[table[row, num_accepted_tokens[row] - 1]].clone()
+            reference = before[slots[row, accepted[row] - 1], :2]
+            torch.testing.assert_close(initial.flatten(), reference)
+            for step in range(end - start):
+                result[:, start + step] = initial + step + 1
+                cache[table[row, step]] = result[0, start + step]
+                expected[slots[row, step], :2] = reference + step + 1
+        return result
+
+    monkeypatch.setattr(kda, "run_recurrent_kda", recurrent)
+    output = kda.recurrent_kda(
+        q,
+        q,
+        q,
+        q,
+        q[..., 0],
+        state,
+        starts,
+        slots,
+        torch.zeros(1),
+        torch.zeros(2),
+        -4,
+        accepted,
+        short_rows=torch.tensor([1]),
+    )
+    assert accepted.tolist() == [3, previous, 4, 1]
+    torch.testing.assert_close(storage, expected)
+    torch.testing.assert_close(output[0, -1].flatten(), before[12, :2] + 4)
+
+
+@pytest.mark.parametrize(
+    "lengths,spec_mask,expected",
+    [
+        ([4, 4, 4, 2], [True] * 4, [3]),
+        ([1, 4, 2], [True] * 3, [0, 2]),
+        ([16, 4, 1, 2], [False, True, False, True], [1]),
+        ([4, 4], [True, True], None),
+    ],
+)
+def test_short_rows_use_compact_spec_order_and_exclude_padding(monkeypatch, lengths, spec_mask, expected):
+    builder = object.__new__(model_kda.Glm5NextGDNHostMetadataBuilder)
+    builder.num_spec = 3
+    builder.spec_sequence_masks_cpu = torch.tensor(spec_mask)
+    spec = SimpleNamespace(kda_short_rows=None)
+    metadata = SimpleNamespace(
+        gdn_num_reqs=len(lengths),
+        num_spec_decodes=sum(spec_mask),
+        num_spec_decode_tokens=sum(n for n, live in zip(lengths, spec_mask) if live),
+        num_accepted_tokens=torch.ones(len(lengths), dtype=torch.int32),
+        spec_decode_metadata=spec,
+        pcp_context=None,
+    )
+    monkeypatch.setattr(model_kda.AscendGDNHostMetadataBuilder, "build", lambda *args: metadata)
+    common = SimpleNamespace(query_start_loc_cpu=torch.tensor([0, *lengths, 1]).cumsum(0))
+    builder.build(0, common)
+    if expected is None:
+        assert spec.kda_short_rows is None
+    else:
+        assert spec.kda_short_rows.tolist() == expected

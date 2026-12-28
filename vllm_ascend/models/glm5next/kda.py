@@ -126,8 +126,19 @@ class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMeta
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
 
-    def build(self, *args, **kwargs):
-        return self._attach_pcp_permutation(super().build(*args, **kwargs))
+    def build(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
+        metadata = super().build(common_prefix_len, common_attn_metadata, *args, **kwargs)
+        spec = getattr(metadata, "spec_decode_metadata", None)
+        if spec is not None and metadata.num_spec_decode_tokens < metadata.num_spec_decodes * (self.num_spec + 1):
+            # Host lengths are already available. Exclude prefill and graph padding
+            # before numbering the compact speculative rows shared by all layers.
+            count = metadata.gdn_num_reqs
+            lengths = common_attn_metadata.query_start_loc_cpu[: count + 1].diff()
+            if count != metadata.num_spec_decodes:
+                lengths = lengths[self.spec_sequence_masks_cpu[:count]]
+            short = ((lengths > 0) & (lengths <= self.num_spec)).nonzero(as_tuple=True)[0]
+            spec.kda_short_rows = short.to(metadata.num_accepted_tokens.device, non_blocking=True)
+        return self._attach_pcp_permutation(metadata)
 
 
 class Glm5NextGDNHostMetadataBackend(AscendGDNHostMetadataBackend):
@@ -971,6 +982,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     self.dt_bias,
                     lower_bound,
                     num_accepted_tokens,
+                    short_rows=getattr(attn_metadata_narrowed.spec_decode_metadata, "kda_short_rows", None),
                 )
             zero_copy_spec_out: torch.Tensor | None = None
             if (

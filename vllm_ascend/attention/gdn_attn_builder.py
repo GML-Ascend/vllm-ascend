@@ -186,6 +186,8 @@ class GDNSpecDecodeMetadata:
     use_upstream_recurrent: bool = False
     # Adaptive FULL graphs retain padded token tensors as query lengths vary.
     use_upstream_conv: bool = False
+    # Logical speculative rows whose next GLM KDA query is shorter than the rollback window.
+    kda_short_rows: torch.Tensor | None = None
 
 
 def _build_actual_seq_lengths(

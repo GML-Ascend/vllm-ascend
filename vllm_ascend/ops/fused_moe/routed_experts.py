@@ -411,12 +411,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         n_shared_experts: int = 0,
         **kwargs,
     ):
-        with expert_offload_weights(self, get_ascend_config()):
+        with expert_offload_weights(self, get_ascend_config(), kwargs.get("layer_name", args[0] if args else None)):
             super().__init__(*args, **kwargs)
-        if self.quant_config is None:
-            # Preserve the pre-refactor BF16 lifecycle: let upstream create
-            # weights first, then install the Ascend execution method.
-            self._replace_quant_method(AscendUnquantizedFusedMoEMethod(self.moe_config))
+            if self.quant_config is None:
+                # Install the native BF16 scheme before the optional offload wrapper.
+                self._replace_quant_method(AscendUnquantizedFusedMoEMethod(self.moe_config))
         self.router: FusedMoERouter | None = None
         ascend_config = get_ascend_config()
         vllm_config = get_current_vllm_config()
