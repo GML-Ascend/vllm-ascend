@@ -36,6 +36,7 @@ The following table lists additional configuration options available in vLLM Asc
 
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
+| `ascend_fusion_config.enable_mega_recurrent_kda` | bool | `false` | Fuse GLM-5.3-Flash MTP3 verification on A3 in eager mode. Set `--additional-config '{"ascend_fusion_config":{"enable_mega_recurrent_kda":true}}'`. Requires 16 local heads, BF16 SD convolution and BF16 recurrent caches. Pure verification batches of 2 to 16 requests use the kernel. Other shapes and modes keep the existing path. |
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
