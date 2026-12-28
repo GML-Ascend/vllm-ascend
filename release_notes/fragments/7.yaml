@@ -1,0 +1,11 @@
+pr: 7
+entries:
+  - category: performance
+    text: >-
+      Extended GLM Flash TP4 MTP3 graph replay on A3 to 16, 32 and 64
+      requests and added optional native transfer plans for tiered expert
+      offload. Rebuild the OMOK extension and set
+      `expert_offload_config.native_sparse_copy` with sparse execution.
+      At 4K input and 256 output tokens, throughput rose from 68.26 to
+      70.19 tokens/s for 32 requests and from 102.67 to 104.52 for 64.
+      Native copies default to off and may require extra HBM for scales.
