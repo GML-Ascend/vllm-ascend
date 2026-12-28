@@ -12,3 +12,7 @@ entries:
       Fixed a vLLM 0.34 issue that could cause concurrent GLM requests to
       overwrite each other's KPool tail state during chunked prefill and
       speculative decoding.
+  - category: bugfix
+    text: >-
+      Fixed incorrect final tokens in GLM-5.3-Flash when the model length
+      limit shortens a speculative decoding step after a longer MTP step.

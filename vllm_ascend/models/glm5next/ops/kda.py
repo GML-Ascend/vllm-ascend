@@ -2,11 +2,32 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM bounded-gate contracts for the AscendC KDA operators."""
 
+import torch
+
 from vllm_ascend.models.glm5next.ops.state_ops import gather_initial_states, scatter_states
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.triton.kda.output_writeback import write_recurrent_output
 
 KDA_MAX_RECURRENT_TOKENS = 8
+
+
+def _rebase_short_queries(
+    state: torch.Tensor, slots: torch.Tensor, accepted: torch.Tensor, rows: torch.Tensor
+) -> torch.Tensor:
+    """Start shortened verification from the previous step's accepted state.
+
+    AscendC checks the rollback offset against the *current* query length.
+    Move the actual prior state to the first output slot, which the recurrence
+    overwrites on its first real token. Keep the original offsets for conv1d
+    and the other layers. Resolve slots here because each cache group owns
+    a different block table.
+    """
+    selected = slots.index_select(0, rows)
+    previous = accepted.index_select(0, rows).long() - 1
+    source = selected.gather(1, previous[:, None]).squeeze(1)
+    initial = gather_initial_states(state, source, torch.ones_like(source, dtype=torch.bool))
+    scatter_states(state, initial, selected[:, 0].contiguous())
+    return accepted.index_fill(0, rows, 1)
 
 
 def recurrent_kda(
@@ -23,12 +44,16 @@ def recurrent_kda(
     lower_bound,
     num_accepted_tokens=None,
     output_buffer=None,
+    *,
+    short_rows: torch.Tensor | None = None,
 ):
     """Update the selected VK state slots, including MTP rejection rollback."""
     num_seqs = cu_seqlens.numel() - 1
     state_indices = state_indices[:num_seqs]
     if num_accepted_tokens is not None:
         num_accepted_tokens = num_accepted_tokens[:num_seqs]
+        if short_rows is not None:
+            num_accepted_tokens = _rebase_short_queries(state, state_indices, num_accepted_tokens, short_rows)
     output = run_recurrent_kda(
         q,
         k,
