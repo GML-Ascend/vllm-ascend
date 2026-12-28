@@ -190,3 +190,30 @@ def test_pool_validation_runs_during_config_derivation():
     _, vc, ac = make_pool_configs(protected=0)
     with pytest.raises(ValueError, match="protected_positions"):
         AscendConfig.derive_and_validate(ac, vc)
+
+
+def test_sparse_glm_native_mtp(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_ascend.distributed.expert_transfer.expert_offload_config.get_current_hardware_profile",
+        lambda: SimpleNamespace(supports=lambda cap: True),
+    )
+    options = ExpertOffloadConfig(enabled=True, tiered=True, sparse_pipeline=True, num_device_experts=8)
+    vc, ac = make_configs()
+    vc.model_config.hf_text_config.model_type = "glm5_next_text"
+    vc.speculative_config = SimpleNamespace(
+        method="mtp",
+        enforce_eager=True,
+        enable_adaptive_verification=False,
+        draft_model_config=SimpleNamespace(
+            model=vc.model_config.model,
+            hf_config=SimpleNamespace(model_type="glm5_next_mtp", architectures=["Glm5NextMTPModel"]),
+        ),
+    )
+    validate_expert_offload_config(options, vc, ac)
+    vc.speculative_config.draft_model_config.model = "other"
+    with pytest.raises(ValueError, match="checkpoint-native"):
+        validate_expert_offload_config(options, vc, ac)
+    vc.speculative_config = None
+    vc.model_config.enforce_eager = False
+    with pytest.raises(ValueError, match="sparse_pipeline requires eager"):
+        validate_expert_offload_config(options, vc, ac)
