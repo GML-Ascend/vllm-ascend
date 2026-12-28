@@ -15,7 +15,7 @@ Tensor run(const Tensor& x, const Tensor& w, Tensor conv, Tensor state, const Te
            const Tensor& a, const Tensor& dt, const Tensor& z, const Tensor& norm, const Tensor& starts,
            const Tensor& ids, const Tensor& accepted, double lower, double eps, bool fuse_norm) {
   const auto t = x.size(0), n = ids.size(0), pages = state.size(0);
-  TORCH_CHECK(n > 0 && n <= 16 && n <= t && t <= n * 4, "Expected up to 16 unpadded MTP3 rows");
+  TORCH_CHECK(n > 0 && n <= 64 && n <= t && t <= n * 4, "Expected up to 64 unpadded MTP3 rows");
   TORCH_CHECK(x.device().type() == c10::DeviceType::PrivateUse1 &&
                   x.get_device() == c10_npu::getCurrentNPUStream().device_index(),
               "Expected current NPU");
@@ -45,7 +45,7 @@ Tensor run(const Tensor& x, const Tensor& w, Tensor conv, Tensor state, const Te
                   conv.stride(0) >= 6 * conv.stride(1) && conv.stride(0) <= INT32_MAX && conv.stride(0) % 16 == 0 &&
                   state.stride(1) == 16384 && state.stride(2) == 128 && state.stride(0) >= 262144 &&
                   state.stride(0) <= INT32_MAX && state.stride(0) % 16 == 0 && ids.stride(0) >= 4 &&
-                  ids.stride(0) <= INT32_MAX / 16,
+                  ids.stride(0) <= INT32_MAX / 64,
               "Unsupported A3 KDA layout");
   auto output = at::empty_like(z);
   std::array<uint8_t*, 14> p;

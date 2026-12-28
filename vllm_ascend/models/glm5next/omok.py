@@ -7,6 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
@@ -14,10 +15,10 @@ from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_f
 
 # Bind only common unpadded shapes. All other eligible shapes still use
 # the native recurrence without allocating another graph per layer.
-_CAPTURE_BATCHES = (1, 4)
+_CAPTURE_BATCHES = (1, 4, 16, 32, 64)
 _HEADS, _DIM, _MTP_WIDTH = 16, 128, 4
 _WIDTH = _HEADS * _DIM
-_MAX_SEQS = 16
+_MAX_SEQS = 64
 
 
 @lru_cache(maxsize=1)
@@ -94,6 +95,39 @@ class OmokArena:
     def __init__(self):
         self.stream = torch.npu.Stream()
         self.pool = torch.npu.graph_pool_handle()
+        self.reduce_stream = torch.npu.Stream()
+
+
+def can_pipeline_projection(proj, tokens):
+    # The 256-row GEMM uses a different reduction tree when split. Restrict
+    # this optimization to the TP4 128-row shape validated on A3.
+    return (
+        tokens == 128
+        and proj.tp_size == 4
+        and proj.input_is_parallel
+        and proj.reduce_results
+        and proj.bias is None
+        and getattr(proj, "custom_op", None) is None
+        and proj.weight.dtype == torch.bfloat16
+        and proj.weight.shape == (4096, 2048)
+        and not proj._forward_pre_hooks
+        and not proj._forward_hooks
+    )
+
+
+def project_and_reduce(proj, x, side):
+    """Overlap the first TP reduction with the second token tile's GEMM."""
+    first, second = x.chunk(2, dim=0)
+    current = torch.npu.current_stream()
+    left = proj.quant_method.apply(proj, first, bias=None)
+    side.wait_stream(current)
+    with torch.npu.stream(side):
+        reduced = tensor_model_parallel_all_reduce(left)
+    right = proj.quant_method.apply(proj, second, bias=None)
+    # Preserve rank order on the same TP communicator. Both inputs stay
+    # live on the graph stream until the side stream rejoins it.
+    current.wait_stream(side)
+    return torch.cat((reduced, tensor_model_parallel_all_reduce(right)), dim=0)
 
 
 class OmokKda:
@@ -145,8 +179,11 @@ class OmokKda:
         )
         # Keep the original reduction tree and BF16 rounding for generation.
         output = a.o_norm(output[None], gate)
-        # The row-parallel layer owns the output GEMM and TP AllReduce.
-        x = a.o_proj(output.view(t, _WIDTH))[0]
+        projected = output.view(t, _WIDTH)
+        if self.arena is not None and ids.shape[0] == 32 and can_pipeline_projection(a.o_proj, t):
+            x = project_and_reduce(a.o_proj, projected, self.arena.reduce_stream)
+        else:
+            x = a.o_proj(projected)[0]
         return layer._mhc_after_attention(x, residual, post, comb)
 
     def _capture(self, layer, args, pages):

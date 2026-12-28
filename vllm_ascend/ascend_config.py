@@ -503,6 +503,7 @@ class ExpertOffloadConfig:
     end_layer: int | None = Field(default=None, gt=0)
     lookahead: int = Field(default=0, ge=0, le=2)
     sparse_pipeline: bool = False
+    native_sparse_copy: bool = False
     prefetch_min_requests: int = Field(default=0, ge=0)
     prior_path: str | None = None
     profile_path: str | None = None
@@ -515,6 +516,8 @@ class ExpertOffloadConfig:
     def _validate_capacity(self):
         if self.end_layer is not None and self.end_layer <= self.first_layer:
             raise ValueError("expert cache layer range must be non-empty")
+        if self.native_sparse_copy and not self.sparse_pipeline:
+            raise ValueError("native_sparse_copy requires sparse_pipeline")
         if self.prefetch_min_requests and not (self.sparse_pipeline and self.lookahead):
             raise ValueError("prefetch_min_requests requires sparse_pipeline with positive lookahead")
         if self.sparse_pipeline and (not self.tiered or self.eviction_policy != "heat"):

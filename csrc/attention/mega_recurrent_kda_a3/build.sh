@@ -15,5 +15,5 @@ bisheng -O3 -std=c++17 -x asc --npu-arch=dav-2201 -fPIC -shared mega.asc \
     -o "$out/libmega_kda_a3.so" -L"$ASCEND_HOME_PATH/lib64" -lascendcl -lruntime -ltiling_api -lplatform -lregister -lprofapi
 g++ -std=c++17 -O2 -fPIC -shared -D_GLIBCXX_USE_CXX11_ABI="$abi" -I"$torch/include" \
     -I"$torch/include/torch/csrc/api/include" -I"$npu/include" -I"$npu/include/third_party/acl/inc" \
-    -I"$ASCEND_HOME_PATH/include" -I"$py" binding.cpp -L"$out" -lmega_kda_a3 -L"$npu/lib" -ltorch_npu \
+    -I"$ASCEND_HOME_PATH/include" -I"$py" binding.cpp expert_plan.cpp -L"$ASCEND_HOME_PATH/lib64" -lascendcl -L"$out" -lmega_kda_a3 -L"$npu/lib" -ltorch_npu \
     -L"$torch/lib" -ltorch_cpu -ltorch -lc10 -Wl,-rpath,'$ORIGIN' -o "$out/libomok_a3.so"

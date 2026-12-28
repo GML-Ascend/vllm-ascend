@@ -13,6 +13,7 @@ class SparsePipeline:
 
     def __init__(self, pool, stream, budget, min_requests=0):
         self.pool = pool
+        self.native = None
         self.stream = stream
         self.min_requests = min_requests
         self.max_budget = budget
@@ -50,6 +51,8 @@ class SparsePipeline:
     def _stage(self, binding, slot, host_ids, hits=()):
         self.pool.owners[slot] = None
         self.active = True
+        if self.native is not None:
+            return self.native.stage(binding, self.stream, host_ids, hits)
         TorchExpertTransfer.copy_experts(
             binding.adapter,
             binding.host_store,
@@ -60,10 +63,11 @@ class SparsePipeline:
             resident_loads=hits,
             stream=self.stream,
         )
+        return self.pool.buffers[slot]
 
     def prepare(self, binding, selected):
         # The caller's blocking route D2H fences both previous consumers of
-        # these buffers. All writes, including late misses, share one FIFO.
+        # these buffers. Host loads and predictions share one FIFO.
         layers = self.pool.bindings
         index = layers.index(binding)
         slot = index % 2
@@ -76,9 +80,8 @@ class SparsePipeline:
         resident = binding.slot_to_expert
         cold = selected.difference(resident)
         hits = tuple((i, e) for i, e in enumerate(resident) if e in selected)
-        self._stage(binding, slot, cold - staged, hits)
+        assembled = self._stage(binding, slot, cold - staged, hits)
         compute = torch.npu.current_stream(binding.device)
-        compute.wait_stream(self.stream)
 
         # Only admit demanded rows hotter than a victim. Copy from the
         # assembled view *after* the old slots have been read. MoE and
@@ -86,6 +89,7 @@ class SparsePipeline:
         policy = binding.policy
         source = self.previous if self.budget and index else None
         order, promotions = policy.observe_sparse(resident, selected, cold, staged, source)
+        compute.wait_stream(self.stream)
         if promotions:
             TorchExpertTransfer.copy_experts(
                 binding.adapter,
@@ -93,9 +97,9 @@ class SparsePipeline:
                 binding.resident,
                 (),
                 binding.device,
-                resident_weights=self.pool.buffers[slot],
+                resident_weights=assembled,
                 resident_loads=promotions,
-                stream=self.stream,
+                stream=compute if self.native is not None else self.stream,
             )
             binding.slot_to_expert = order
             binding.mapping.update(order)
@@ -107,4 +111,4 @@ class SparsePipeline:
                 self._stage(successor, 1 - slot, predicted)
                 self.pending = (successor, predicted)
                 successor.policy.issued += len(predicted)
-        return self.pool.buffers[slot]
+        return assembled

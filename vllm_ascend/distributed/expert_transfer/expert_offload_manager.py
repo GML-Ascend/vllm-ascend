@@ -270,7 +270,11 @@ class LayerOffloadBinding:
             self.ready = None
         if not manager.has_prefill:
             # Only resident selection needs routes on the CPU; prefill loads all experts.
-            selected_expert_ids = set(topk_ids.detach().to(device="cpu", dtype=torch.long).reshape(-1).tolist())
+            if manager.pipeline is not None and manager.pipeline.native is not None:
+                # Copy the router's native integers, avoiding a second cast on the NPU.
+                selected_expert_ids = set(topk_ids.detach().cpu().reshape(-1).tolist())
+            else:
+                selected_expert_ids = set(topk_ids.detach().to(device="cpu", dtype=torch.long).reshape(-1).tolist())
             if self.options.tiered and (
                 min(selected_expert_ids, default=0) < 0 or max(selected_expert_ids, default=0) >= self.num_experts
             ):
@@ -676,6 +680,10 @@ class ExpertOffloadManager:
                 self.pipeline = SparsePipeline(
                     self.full_pool, self.prefetch_stream, first.options.lookahead, first.options.prefetch_min_requests
                 )
+                if first.options.native_sparse_copy:
+                    from .native_staging import NativeStaging
+
+                    self.pipeline.native = NativeStaging(self.full_pool)
             if first.options.profile_path and torch.distributed.get_rank() == 0:
                 self.profile_path = first.options.profile_path
             logger.info(

@@ -129,3 +129,28 @@ def test_invalid_prefetch_min_requests(minimum, sparse, depth):
             prefetch_min_requests=minimum,
             num_device_experts=8,
         )
+
+
+def test_native_copy_requires_explicit_sparse_opt_in():
+    assert not ExpertOffloadConfig().native_sparse_copy
+    with pytest.raises(ValueError, match="native_sparse_copy requires"):
+        ExpertOffloadConfig(enabled=True, tiered=True, num_device_experts=8, native_sparse_copy=True)
+
+
+def test_native_stage_separates_host_and_device_rows(monkeypatch):
+    from contextlib import nullcontext
+
+    from vllm_ascend.distributed.expert_transfer.native_staging import NativeStaging
+
+    binding = object()
+    calls = []
+    native = NativeStaging.__new__(NativeStaging)
+    views = {"scales": object()}
+    plan = SimpleNamespace(stage=lambda ids, slots: calls.append((ids, slots)))
+    native.plans = {id(binding): (plan, views)}
+    monkeypatch.setattr(torch.npu, "stream", lambda _: nullcontext())
+    out = native.stage(binding, None, {19, 4}, [(0, 9), (5, 8)])
+    assert out is views
+    assert calls == [([4, 19], []), ([9, 8], [0, 5])]
+    native.stage(binding, None, set(), [])
+    assert len(calls) == 2

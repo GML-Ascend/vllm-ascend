@@ -132,3 +132,32 @@ def test_mega_recurrent_kda(lengths, accepted, backend):
     torch.testing.assert_close(state.cpu()[untouched], ref_state.cpu()[untouched], rtol=0, atol=0)
     torch.testing.assert_close(state[:, heads:].cpu(), ref_state[:, heads:].cpu(), rtol=0, atol=0)
     assert previous.tolist() == accepted
+
+
+@pytest.mark.parametrize("batch", [32, 64])
+def test_wide_kda(batch):
+    test_mega_recurrent_kda([4] * batch, [1, 2, 3, 4] * (batch // 4), "ascendc_raw")
+
+
+@torch.inference_mode()
+def test_native_expert_plan():
+    if not Path(vllm_ascend.__file__).with_name("libomok_a3.so").is_file():
+        pytest.skip("Build the A3 extension first")
+    load_operator()
+    pages = [torch.empty(4, 512, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+    for i, chunk in enumerate(pages):
+        chunk.copy_(torch.arange(4 * i, 4 * i + 4).byte()[:, None])
+    dst = torch.zeros(8, 512, dtype=torch.uint8, device="npu")
+    resident = torch.tensor([66, 77], dtype=torch.uint8, device="npu")[:, None].expand(2, 512).contiguous()
+    plan = torch.classes._C_ascend.OmokExpertPlan([pages], [dst], [resident])
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        plan.stage([2, 3, 4, 5], [])
+    plan.stage([1, 6], [1, 0])
+    torch.npu.current_stream().wait_stream(stream)
+    expected = torch.tensor([0, 77, 2, 3, 4, 5, 66, 0], dtype=torch.uint8)
+    assert torch.equal(dst.cpu(), expected[:, None].expand_as(dst))
+    for ids, slots in [([-1], []), ([8], []), ([1], [2]), ([1, 2], [0])]:
+        with pytest.raises(RuntimeError):
+            plan.stage(ids, slots)

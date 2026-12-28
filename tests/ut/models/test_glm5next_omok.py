@@ -39,7 +39,7 @@ def _inputs():
         ("num_prefills", 1),
         ("num_decodes", 1),
         ("num_actual_tokens", 14),
-        ("num_spec_decodes", 17),
+        ("num_spec_decodes", 65),
         ("num_spec_decodes", 0),
         ("spec_query_start_loc", None),
         ("spec_state_indices_tensor", None),
@@ -124,3 +124,51 @@ def test_dense_prefix_checks_all_layers_before_writing(monkeypatch):
     meta["2"].num_prefills = 0
     assert torch.equal(runner(blocks[0], x, None, None, None)[-1], x * 15)
     assert calls == ["0", "1", "2"]
+
+
+@pytest.mark.parametrize("tokens", [16, 64, 127, 128, 129, 256, 512])
+def test_tp_pipeline_only_uses_the_validated_shape(tokens):
+    proj = SimpleNamespace(
+        tp_size=4,
+        input_is_parallel=True,
+        reduce_results=True,
+        bias=None,
+        custom_op=None,
+        weight=torch.empty(4096, 2048, dtype=torch.bfloat16, device="meta"),
+        _forward_hooks={},
+        _forward_pre_hooks={},
+    )
+    assert omok.can_pipeline_projection(proj, tokens) == (tokens == 128)
+    for field, value in (
+        ("custom_op", object()),
+        ("bias", 1),
+        ("tp_size", 2),
+        ("reduce_results", False),
+        ("input_is_parallel", False),
+        ("_forward_hooks", {0: object()}),
+    ):
+        assert not omok.can_pipeline_projection(SimpleNamespace(**{**vars(proj), field: value}), 128)
+
+
+def test_projection_joins_before_second_reduce(monkeypatch):
+    from contextlib import nullcontext
+
+    trace = []
+    current = SimpleNamespace(wait_stream=lambda _: trace.append("join"))
+    side = SimpleNamespace(wait_stream=lambda _: trace.append("ready"))
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: current)
+    monkeypatch.setattr(torch.npu, "stream", lambda _: nullcontext())
+
+    def gemm(proj, tile, bias):
+        trace.append("gemm")
+        return tile * 2
+
+    def reduce(x):
+        trace.append("reduce")
+        return x + 1
+
+    monkeypatch.setattr(omok, "tensor_model_parallel_all_reduce", reduce)
+    x = torch.arange(256).view(128, 2)
+    y = omok.project_and_reduce(SimpleNamespace(quant_method=SimpleNamespace(apply=gemm)), x, side)
+    assert torch.equal(y, x * 2 + 1)
+    assert trace == ["gemm", "ready", "reduce", "gemm", "join", "reduce"]
